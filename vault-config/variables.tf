@@ -29,3 +29,9 @@ variable "app_rw_max_ttl" {
   type        = number
   default     = 300
 }
+
+variable "kafka_bootstrap_servers" {
+  description = "Same address in CI (CoreDNS rewrite) and on a laptop (kubectl port-forward)"
+  type        = list(string)
+  default     = ["kafka.127.0.0.1.nip.io:9093"]
+}

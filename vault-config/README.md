@@ -9,11 +9,27 @@ merge requests**; nobody holds a Vault token that can change this configuration.
 | `policies/*.hcl` | One policy per role: `vault-operator`, `dba`, `app-developer`, `demo-app` |
 | `auth.tf` | OIDC login role for people, Kubernetes role for demo-app |
 | `database.tf` | Dynamic MySQL roles (`app-rw`, `readonly`, `dba-admin`) and their TTLs |
+| `redis.tf` | Dynamic Redis ACL users (`cache-rw`, `cache-ro`): key patterns and command categories |
+| `couchbase.tf` | Dynamic Couchbase users (`couchbase-app`: `bucket_full_access[demo]`) |
+| `clickhouse.tf` | Dynamic ClickHouse users (`clickhouse-app`, `analytics-ro`) that get DBA-defined roles |
+| `kafka.tf` | Kafka client certificate roles (CN = principal), topics and ACLs |
 
 Not in here (layer 0, changed only via break-glass): audit devices, auth method
-configuration (GitLab as IdP), the pipeline's own JWT roles and policies, and the
-MySQL root connection. That keeps a merged MR from disabling auditing or widening
-the pipeline's own permissions.
+configuration (GitLab as IdP), the pipeline's own JWT roles and policies, the data
+store connections and their root credentials, plugin registration (sha256), the
+Kafka CA, the broker identity and the CI Kafka identities. That keeps a merged MR
+from disabling auditing or widening the pipeline's own permissions.
+
+## Review checklist for data store roles
+
+- Redis `rules` and Couchbase `roles` are the real boundary: the account Vault
+  uses can grant anything there. ClickHouse users can only receive the DBA's roles.
+- A Kafka PKI role that may issue `CN=X` lets its holder act as `User:X`: review
+  the role and the ACLs of `X` together. Names of layer-0 identities
+  (`kafka-broker`, `kafka-acl-admin`, `kafka-acl-viewer`) are refused by policy.
+- The Kafka provider authenticates with a 10-minute certificate issued during the
+  run: `kafka-acl-viewer` (describe only) in MR pipelines, `kafka-acl-admin` on
+  protected `main`. Nothing is stored.
 
 ## Workflow
 

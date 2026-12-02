@@ -14,3 +14,13 @@ provider "vault" {
     }
   }
 }
+
+# mTLS with a certificate issued by Vault for this run only (kafka.tf).
+provider "kafka" {
+  bootstrap_servers = var.kafka_bootstrap_servers
+  tls_enabled       = true
+  skip_tls_verify   = false
+  ca_cert           = ephemeral.vault_generic_endpoint.kafka_ci_cert.write_data["issuing_ca"]
+  client_cert       = ephemeral.vault_generic_endpoint.kafka_ci_cert.write_data["certificate"]
+  client_key        = ephemeral.vault_generic_endpoint.kafka_ci_cert.write_data["private_key"]
+}

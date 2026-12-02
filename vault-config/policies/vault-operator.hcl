@@ -48,6 +48,23 @@ path "database/roles/*" {
 path "kv/metadata/*" {
   capabilities = ["list"]
 }
+path "pki-kafka/roles" {
+  capabilities = ["list"]
+}
+path "pki-kafka/roles/*" {
+  capabilities = ["read"]
+}
+path "pki-kafka/cert/ca" {
+  capabilities = ["read"]
+}
+# Registered plugins and their pinned sha256 (root-protected paths: reading
+# needs sudo). No create/update: registering a plugin is layer 0.
+path "sys/plugins/catalog" {
+  capabilities = ["read", "sudo"]
+}
+path "sys/plugins/catalog/*" {
+  capabilities = ["read", "list", "sudo"]
+}
 
 # ---- incident response
 path "sys/leases/lookup" {

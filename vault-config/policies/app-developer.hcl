@@ -1,5 +1,5 @@
 # acme/app-team — self-service for the demo-app's static configuration and
-# short-lived read-only database access for debugging.
+# short-lived read-only access to its data stores for debugging.
 
 path "kv/data/demo-app/*" {
   capabilities = ["create", "read", "update", "delete"]
@@ -23,7 +23,19 @@ path "kv/metadata/demo-app/*" {
 path "database/creds/readonly" {
   capabilities = ["read"]
 }
+path "database/creds/cache-ro" {
+  capabilities = ["read"]
+}
+path "database/creds/analytics-ro" {
+  capabilities = ["read"]
+}
 # Let people clean up their debugging credentials early.
 path "sys/leases/revoke/database/creds/readonly/*" {
+  capabilities = ["update"]
+}
+path "sys/leases/revoke/database/creds/cache-ro/*" {
+  capabilities = ["update"]
+}
+path "sys/leases/revoke/database/creds/analytics-ro/*" {
   capabilities = ["update"]
 }

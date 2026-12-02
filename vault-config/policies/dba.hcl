@@ -7,8 +7,15 @@ path "database/creds/dba-admin" {
 path "database/creds/readonly" {
   capabilities = ["read"]
 }
+path "database/creds/cache-ro" {
+  capabilities = ["read"]
+}
+path "database/creds/analytics-ro" {
+  capabilities = ["read"]
+}
 
-path "database/config/mysql" {
+# Connection settings of every store (never the password).
+path "database/config/*" {
   capabilities = ["read"]
 }
 path "database/roles" {

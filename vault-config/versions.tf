@@ -3,6 +3,7 @@ terraform {
 
   required_providers {
     vault = { source = "hashicorp/vault", version = "5.14.0" }
+    kafka = { source = "Mongey/kafka", version = "0.13.2" }
   }
 
   # GitLab-managed Terraform state (locking + versioning). Configured through
