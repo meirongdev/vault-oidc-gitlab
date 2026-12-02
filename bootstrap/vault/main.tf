@@ -15,7 +15,8 @@ terraform {
     vault = { source = "hashicorp/vault", version = "5.14.0" }
   }
   # No secrets end up in this state: the OIDC client secret and the MySQL
-  # password are write-only arguments fed from ephemeral variables.
+  # password are write-only arguments fed from ephemeral variables; the other
+  # stores' bootstrap passwords never pass through Terraform (datastores.tf).
   backend "local" {
     path = "../../.secrets/tfstate/vault-bootstrap.tfstate"
   }
@@ -94,7 +95,7 @@ resource "vault_mount" "kv" {
 resource "vault_mount" "database" {
   path                      = "database"
   type                      = "database"
-  description               = "Dynamic MySQL credentials"
+  description               = "Dynamic credentials: MySQL, Redis, Couchbase, ClickHouse"
   default_lease_ttl_seconds = 3600
   max_lease_ttl_seconds     = 86400
 }

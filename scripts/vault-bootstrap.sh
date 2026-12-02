@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
 # Step 7: one-time Vault bootstrap with the initial root token.
-#   1. layer 0 (bootstrap/vault): audit, auth methods, CI roles, DB connection + rotate-root
-#   2. seed kv/demo-app/config
-#   3. layer 1 (vault-config) first apply, state stored in GitLab
-#   4. push vault-config to GitLab acme/vault-config, protect main
-#   5. revoke the root token — from now on: MRs, or `make break-glass`
+#   1. layer 0 (bootstrap/vault): audit, auth methods, CI roles, DB connections +
+#      rotate-root, plugin registration, Kafka PKI
+#   2. Kafka (its broker certificate comes from layer 0)
+#   3. seed kv/demo-app/config
+#   4. layer 1 (vault-config) first apply, state stored in GitLab
+#   5. push vault-config to GitLab acme/vault-config, protect main
+#   6. revoke the root token — from now on: MRs, or `make break-glass`
 source "$(dirname "$0")/lib.sh"
-require terraform jq curl git vault rsync kubectl
+require terraform jq curl git vault rsync kubectl nc
 
 marker="$SECRETS_DIR/.vault-bootstrapped"
 if [ -f "$marker" ]; then
@@ -24,12 +26,8 @@ vault token lookup >/dev/null 2>&1 || die "initial root token is not valid (alre
 # ------------------------------------------------------------------ layer 0
 "$ROOT_DIR/scripts/vault-layer0.sh"
 
-if [ -f "$SECRETS_DIR/mysql-vault-bootstrap-password" ]; then
-  log "MySQL 'vault' password rotated by Vault; deleting the bootstrap copy"
-  k -n mysql delete secret mysql-vault-bootstrap --ignore-not-found >/dev/null
-  rm -f "$SECRETS_DIR/mysql-vault-bootstrap-password"
-  touch "$SECRETS_DIR/.mysql-root-rotated"
-fi
+# ------------------------------------------------------------------ Kafka
+"$ROOT_DIR/scripts/kafka.sh"
 
 # ------------------------------------------------------------------ seed KV
 if ! vault kv get -mount=kv demo-app/config >/dev/null 2>&1; then
@@ -47,7 +45,9 @@ TF_HTTP_PASSWORD="$(gitlab_token)"
 
 log "Applying vault-config (layer 1) — initial apply, state in GitLab"
 terraform -chdir="$ROOT_DIR/vault-config" init -input=false -reconfigure >/dev/null
-terraform -chdir="$ROOT_DIR/vault-config" apply -input=false -auto-approve
+kafka_port_forward
+terraform -chdir="$ROOT_DIR/vault-config" apply -input=false -auto-approve || { kill "$KAFKA_PF_PID"; exit 1; }
+kill "$KAFKA_PF_PID"
 
 # ------------------------------------------------------------------ push to GitLab
 if gl_api GET "/projects/$project_id/repository/branches/main" >/dev/null 2>&1; then

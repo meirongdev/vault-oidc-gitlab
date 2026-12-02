@@ -30,3 +30,13 @@ path "auth/kubernetes/role/*" {
 path "database/roles/*" {
   capabilities = ["read", "list"]
 }
+
+# Kafka client certificate roles (layer 1) ...
+path "pki-kafka/roles/*" {
+  capabilities = ["read", "list"]
+}
+# ... and a viewer certificate for the Kafka provider: User:kafka-acl-viewer
+# may only DESCRIBE the cluster, topics and ACLs (scripts/kafka.sh).
+path "pki-kafka/issue/kafka-acl-viewer" {
+  capabilities = ["update"]
+}

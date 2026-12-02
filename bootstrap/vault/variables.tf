@@ -52,3 +52,24 @@ variable "mysql_vault_password_version" {
   type    = number
   default = 1
 }
+
+variable "clickhouse_plugin_version" {
+  description = "Version the ClickHouse plugin reports (plugins/Dockerfile CLICKHOUSE_PLUGIN_VERSION)"
+  type        = string
+  default     = "v0.1.4-0.20260619151344-9ca33fa4c4da"
+}
+
+variable "clickhouse_plugin_sha256" {
+  description = "Reviewed sha256 for the node's architecture, from plugins/SHA256SUMS (set by vault-layer0.sh)"
+  type        = string
+  validation {
+    condition     = can(regex("^[0-9a-f]{64}$", var.clickhouse_plugin_sha256))
+    error_message = "Must be a hex sha256."
+  }
+}
+
+variable "kafka_host" {
+  description = "Kafka bootstrap host, same inside and outside the cluster (CoreDNS rewrite)"
+  type        = string
+  default     = "kafka.127.0.0.1.nip.io"
+}

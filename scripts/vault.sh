@@ -3,6 +3,9 @@
 source "$(dirname "$0")/lib.sh"
 require helm kubectl curl jq
 
+# Plugin binaries are copied in by an init container (helm/vault-values.yaml).
+"$ROOT_DIR/scripts/plugins.sh"
+
 log "Installing Vault"
 helm repo add hashicorp https://helm.releases.hashicorp.com >/dev/null 2>&1 || true
 helm repo update hashicorp >/dev/null
@@ -12,6 +15,14 @@ helm upgrade --install vault hashicorp/vault \
   --kube-context "$KUBE_CONTEXT" --namespace vault --server-side=false \
   --version 0.35.0 -f "$ROOT_DIR/helm/vault-values.yaml"
 
+# The chart's StatefulSet uses updateStrategy OnDelete: roll vault-0 by hand when
+# its spec changed. It comes back sealed (unsealed below).
+update_rev="$(k -n vault get statefulset vault -o jsonpath='{.status.updateRevision}')"
+pod_rev="$(k -n vault get pod vault-0 -o jsonpath='{.metadata.labels.controller-revision-hash}' 2>/dev/null || true)"
+if [ -n "$pod_rev" ] && [ "$pod_rev" != "$update_rev" ]; then
+  log "Vault pod spec changed; restarting vault-0 (it will need unsealing)"
+  k -n vault delete pod vault-0 --wait=true >/dev/null
+fi
 k -n vault wait --for=jsonpath='{.status.phase}'=Running pod/vault-0 --timeout=300s
 wait_for "Vault API reachable at $VAULT_URL" 180 curl -fsS "$VAULT_URL/v1/sys/seal-status"
 

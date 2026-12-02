@@ -2,6 +2,7 @@
 # - Integrated Raft storage (single replica for the laptop; scale replicas to 3/5 in prod)
 # - Agent Injector for pod-local secret delivery (tmpfs, never in etcd)
 # - All pods comply with the "restricted" Pod Security Standard
+# - ClickHouse database plugin from plugins/ (init container, sha256-pinned)
 global:
   enabled: true
   tlsDisable: true # demo only: see "安全考量与生产化差距"
@@ -61,13 +62,36 @@ server:
         allowPrivilegeEscalation: false
         readOnlyRootFilesystem: true
         capabilities: { drop: ["ALL"] }
+  # Third-party plugins (plugins/Dockerfile): an init container copies the
+  # binaries into an emptyDir, so Vault keeps running the official image and the
+  # plugin directory is read-only for Vault. Registration pins the sha256
+  # (bootstrap/vault/plugins.tf).
+  extraInitContainers:
+    - name: plugins
+      image: vault-plugins:0.1.0
+      imagePullPolicy: IfNotPresent
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities: { drop: ["ALL"] }
+      resources:
+        requests: { cpu: 10m, memory: 16Mi }
+        limits: { memory: 32Mi }
+      volumeMounts:
+        - name: plugins
+          mountPath: /vault/plugins
   # The chart renders the final config into /tmp; give it a writable tmpfs.
   volumes:
     - name: tmp
       emptyDir: { medium: Memory, sizeLimit: 16Mi }
+    - name: plugins
+      emptyDir: { sizeLimit: 128Mi }
   volumeMounts:
     - name: tmp
       mountPath: /tmp
+    - name: plugins
+      mountPath: /vault/plugins
+      readOnly: true
   standalone:
     enabled: false
   ha:
@@ -80,6 +104,7 @@ server:
         ui = true
         cluster_name = "vault-demo"
         disable_mlock = true
+        plugin_directory = "/vault/plugins"
 
         # Vault 2.x requires a token for generate-root by default. With no standing
         # root token and the IdP possibly down, break-glass must work with the
