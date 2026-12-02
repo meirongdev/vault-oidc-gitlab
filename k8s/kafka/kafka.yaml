@@ -1,0 +1,241 @@
+# Apache Kafka 4.4, single node in KRaft mode (broker + controller), mTLS only.
+#  - Every listener is TLS 1.3 with client certificates required. Certificates
+#    come from Vault PKI (pki-kafka): the broker's own via a Vault Agent init
+#    container (k8s auth role kafka-broker, bootstrap/vault/kafka.tf), clients'
+#    from their own Vault roles.
+#  - Principal = certificate CN (ssl.principal.mapping.rules), authorization by
+#    ACLs only (StandardAuthorizer, deny when no ACL matches). super.users: the
+#    broker itself and kafka-acl-admin (Terraform in acme/vault-config, CI only).
+#  - Same address everywhere: kafka.127.0.0.1.nip.io:9093 (CoreDNS rewrite in the
+#    cluster, kubectl port-forward on the host).
+#  - The image's docker entrypoint rewrites files under /opt/kafka; we run
+#    kafka-storage.sh / kafka-server-start.sh directly so the root filesystem
+#    stays read-only.
+#  - The broker certificate (30 days) is issued at pod start only; rotation =
+#    restart. Production: an agent sidecar + Kafka's dynamic keystore reload.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: kafka
+  namespace: kafka
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: kafka
+  namespace: kafka
+data:
+  server.properties: |
+    process.roles=broker,controller
+    node.id=1
+    controller.quorum.voters=1@localhost:9094
+    listeners=MTLS://:9093,CONTROLLER://localhost:9094
+    advertised.listeners=MTLS://kafka.127.0.0.1.nip.io:9093
+    listener.security.protocol.map=MTLS:SSL,CONTROLLER:SSL
+    inter.broker.listener.name=MTLS
+    controller.listener.names=CONTROLLER
+    log.dirs=/var/lib/kafka/data
+
+    # Single node
+    num.partitions=1
+    offsets.topic.replication.factor=1
+    transaction.state.log.replication.factor=1
+    transaction.state.log.min.isr=1
+    share.coordinator.state.topic.replication.factor=1
+    share.coordinator.state.topic.min.isr=1
+    group.initial.rebalance.delay.ms=0
+    # Topics are declared in Terraform (acme/vault-config), never auto-created.
+    auto.create.topics.enable=false
+
+    # TLS: Vault-issued PEM files, unencrypted PKCS#8 key on a tmpfs
+    ssl.client.auth=required
+    ssl.protocol=TLSv1.3
+    ssl.enabled.protocols=TLSv1.3
+    ssl.endpoint.identification.algorithm=https
+    ssl.keystore.type=PEM
+    ssl.keystore.location=/vault/secrets/broker.pem
+    ssl.truststore.type=PEM
+    ssl.truststore.location=/vault/secrets/ca.pem
+    # CN=demo-app -> User:demo-app. Any other subject shape matches no ACL.
+    ssl.principal.mapping.rules=RULE:^CN=([^,]+)$/$1/,DEFAULT
+
+    # Authorization
+    authorizer.class.name=org.apache.kafka.metadata.authorizer.StandardAuthorizer
+    allow.everyone.if.no.acl.found=false
+    super.users=User:kafka-broker;User:kafka-acl-admin
+  log4j2.yaml: |
+    # Console only (read-only root filesystem). Denied requests are logged by
+    # kafka.authorizer.logger at INFO.
+    Configuration:
+      Appenders:
+        Console:
+          name: STDOUT
+          PatternLayout:
+            pattern: "[%d] %p %m (%c)%n"
+      Loggers:
+        Root:
+          level: INFO
+          AppenderRef:
+            - ref: STDOUT
+        Logger:
+          - name: kafka.request.logger
+            level: WARN
+          - name: kafka.network.RequestChannel$
+            level: WARN
+          - name: kafka.authorizer.logger
+            level: INFO
+  # Formats the log directory on first start (cluster id generated once).
+  format.sh: |
+    #!/bin/bash
+    set -euo pipefail
+    if [ -f /var/lib/kafka/data/meta.properties ]; then
+      echo "log dir already formatted"; exit 0
+    fi
+    /opt/kafka/bin/kafka-storage.sh format --ignore-formatted \
+      -t "$(/opt/kafka/bin/kafka-storage.sh random-uuid)" -c /config/server.properties
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: kafka
+  namespace: kafka
+  labels:
+    app.kubernetes.io/name: kafka
+spec:
+  selector:
+    app.kubernetes.io/name: kafka
+  ports:
+    - { name: mtls, port: 9093, targetPort: mtls }
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: kafka
+  namespace: kafka
+  labels:
+    app.kubernetes.io/name: kafka
+spec:
+  serviceName: kafka
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: kafka
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: kafka
+      annotations:
+        vault.hashicorp.com/agent-inject: "true"
+        vault.hashicorp.com/role: "kafka-broker"
+        # Init container only: one certificate per pod start.
+        vault.hashicorp.com/agent-pre-populate-only: "true"
+        vault.hashicorp.com/agent-init-first: "true"
+        vault.hashicorp.com/agent-service-account-token-volume-name: "vault-token"
+        # Private key + certificate (PEM keystore). Key in PKCS#8 as Kafka requires.
+        vault.hashicorp.com/agent-inject-secret-broker.pem: "pki-kafka/issue/kafka-broker"
+        vault.hashicorp.com/agent-inject-template-broker.pem: |
+          {{- with secret "pki-kafka/issue/kafka-broker" "common_name=kafka-broker" "alt_names=kafka.127.0.0.1.nip.io,kafka.kafka.svc.cluster.local,localhost" "private_key_format=pkcs8" -}}
+          {{ .Data.private_key }}
+          {{ .Data.certificate }}
+          {{- end }}
+        vault.hashicorp.com/agent-inject-perms-broker.pem: "0440"
+        # Trust anchor for client certificates (and the controller connection).
+        vault.hashicorp.com/agent-inject-secret-ca.pem: "pki-kafka/cert/ca"
+        vault.hashicorp.com/agent-inject-template-ca.pem: |
+          {{- with secret "pki-kafka/cert/ca" -}}{{ .Data.certificate }}{{- end }}
+    spec:
+      serviceAccountName: kafka
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile: { type: RuntimeDefault }
+      initContainers:
+        - name: format
+          image: apache/kafka:4.4.0
+          imagePullPolicy: IfNotPresent
+          command: ["bash", "/config/format.sh"]
+          env:
+            - { name: LOG_DIR, value: /tmp/logs }
+            - { name: KAFKA_LOG4J_OPTS, value: "-Dlog4j2.configurationFile=/config/log4j2.yaml" }
+          securityContext: &hardened
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: ["ALL"] }
+          resources:
+            limits: { memory: 256Mi }
+          volumeMounts: &mounts
+            - { name: data, mountPath: /var/lib/kafka/data }
+            - { name: config, mountPath: /config, readOnly: true }
+            - { name: tmp, mountPath: /tmp }
+      containers:
+        - name: kafka
+          image: apache/kafka:4.4.0
+          imagePullPolicy: IfNotPresent
+          command: ["/opt/kafka/bin/kafka-server-start.sh", "/config/server.properties"]
+          env:
+            - { name: LOG_DIR, value: /tmp/logs }
+            - { name: KAFKA_LOG4J_OPTS, value: "-Dlog4j2.configurationFile=/config/log4j2.yaml" }
+            - { name: KAFKA_HEAP_OPTS, value: "-Xms256m -Xmx384m" }
+          ports:
+            - { name: mtls, containerPort: 9093 }
+          securityContext: *hardened
+          resources:
+            requests: { cpu: 100m, memory: 512Mi }
+            limits: { memory: 768Mi }
+          readinessProbe:
+            tcpSocket: { port: mtls }
+            periodSeconds: 10
+          livenessProbe:
+            tcpSocket: { port: mtls }
+            initialDelaySeconds: 30
+            periodSeconds: 20
+          volumeMounts: *mounts
+      volumes:
+        - name: config
+          configMap: { name: kafka }
+        - name: tmp
+          emptyDir: {}
+        - name: vault-token
+          projected:
+            sources:
+              - serviceAccountToken:
+                  path: token
+                  audience: vault
+                  expirationSeconds: 600
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 2Gi
+---
+# Default-deny ingress. Clients: demo-app, CI jobs (Terraform's Kafka provider)
+# and the broker itself (its advertised address loops back through the Service).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: kafka-ingress
+  namespace: kafka
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: kafka
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels: { kubernetes.io/metadata.name: demo-app }
+          podSelector:
+            matchLabels: { app.kubernetes.io/name: demo-app }
+        - namespaceSelector:
+            matchLabels: { kubernetes.io/metadata.name: gitlab-runner }
+        - podSelector:
+            matchLabels: { app.kubernetes.io/name: kafka }
+      ports:
+        - { protocol: TCP, port: 9093 }

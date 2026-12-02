@@ -9,6 +9,10 @@ IMAGES=(
   hashicorp/vault:2.2.2
   hashicorp/vault-k8s:1.8.0
   mysql:8.4.13
+  redis:7.4.12
+  couchbase:community-8.0.2
+  clickhouse/clickhouse-server:26.3.77.6-distroless
+  apache/kafka:4.4.0
   registry.gitlab.com/gitlab-org/gitlab-runner:alpine-v19.6.1
   busybox:1.37
 )

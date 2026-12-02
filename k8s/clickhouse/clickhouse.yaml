@@ -1,0 +1,186 @@
+# ClickHouse 26.3 LTS (distroless, uid 101), single node, analytics store of demo-app.
+#  - `default` can only log in from localhost (break-glass / DBA, password hash in
+#    Secret clickhouse-default). The client config with its password is mounted so
+#    that `kubectl exec ... clickhouse client` needs no password on the command line.
+#  - DBA-owned objects (bootstrap.sql, run by scripts/clickhouse.sh): table
+#    demo.page_views and the roles app_rw / analyst_ro.
+#  - "vault" (SQL user, created by the script with a one-time password) can only
+#    CREATE/ALTER/DROP USER and hand out app_rw / analyst_ro (ADMIN OPTION). Vault
+#    rotates its password right away (database/rotate-root).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: clickhouse
+  namespace: clickhouse
+data:
+  server.xml: |
+    <clickhouse>
+      <logger>
+        <level>information</level>
+        <console>1</console>
+        <log remove="remove"/>
+        <errorlog remove="remove"/>
+      </logger>
+      <listen_host>0.0.0.0</listen_host>
+      <!-- Small footprint for a laptop (ClickHouse "small servers" guidance).
+           Idle RSS is ~0.5 GiB: the binary's mapped code counts too. -->
+      <mark_cache_size>67108864</mark_cache_size>
+      <index_mark_cache_size>16777216</index_mark_cache_size>
+      <uncompressed_cache_size>0</uncompressed_cache_size>
+      <mmap_cache_size>64</mmap_cache_size>
+      <max_server_memory_usage_to_ram_ratio>0.8</max_server_memory_usage_to_ram_ratio>
+      <background_schedule_pool_size>16</background_schedule_pool_size>
+      <max_concurrent_queries>50</max_concurrent_queries>
+      <!-- Keep query_log (who ran what) and add session_log (every login, with
+           the Vault-generated user name). Drop the metric/trace logs. -->
+      <session_log>
+        <database>system</database>
+        <table>session_log</table>
+        <ttl>event_date + INTERVAL 30 DAY</ttl>
+        <flush_interval_milliseconds>7500</flush_interval_milliseconds>
+      </session_log>
+      <query_log>
+        <ttl>event_date + INTERVAL 7 DAY</ttl>
+      </query_log>
+      <metric_log remove="remove"/>
+      <asynchronous_metric_log remove="remove"/>
+      <query_metric_log remove="remove"/>
+      <trace_log remove="remove"/>
+      <text_log remove="remove"/>
+      <latency_log remove="remove"/>
+      <error_log remove="remove"/>
+      <part_log remove="remove"/>
+      <processors_profile_log remove="remove"/>
+      <opentelemetry_span_log remove="remove"/>
+      <query_views_log remove="remove"/>
+      <background_schedule_pool_log remove="remove"/>
+      <!-- SQL-managed users (Vault's dynamic users) live on the PVC -->
+      <user_directories>
+        <users_xml><path>users.xml</path></users_xml>
+        <local_directory><path>/var/lib/clickhouse/access/</path></local_directory>
+      </user_directories>
+    </clickhouse>
+  bootstrap.sql: |
+    CREATE DATABASE IF NOT EXISTS demo;
+    CREATE TABLE IF NOT EXISTS demo.page_views
+    (
+        ts      DateTime64(3) DEFAULT now64(3),
+        pod     LowCardinality(String),
+        path    String,
+        db_user String
+    )
+    ENGINE = MergeTree ORDER BY ts
+    TTL toDateTime(ts) + INTERVAL 7 DAY;
+    CREATE ROLE IF NOT EXISTS app_rw;
+    GRANT SELECT, INSERT ON demo.page_views TO app_rw;
+    CREATE ROLE IF NOT EXISTS analyst_ro;
+    GRANT SELECT ON demo.* TO analyst_ro;
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: clickhouse
+  namespace: clickhouse
+  labels:
+    app.kubernetes.io/name: clickhouse
+spec:
+  selector:
+    app.kubernetes.io/name: clickhouse
+  ports:
+    - { name: native, port: 9000, targetPort: native }
+    - { name: http, port: 8123, targetPort: http }
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: clickhouse
+  namespace: clickhouse
+  labels:
+    app.kubernetes.io/name: clickhouse
+spec:
+  serviceName: clickhouse
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: clickhouse
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: clickhouse
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 101
+        runAsGroup: 101
+        fsGroup: 101
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: clickhouse
+          image: clickhouse/clickhouse-server:26.3.77.6-distroless
+          imagePullPolicy: IfNotPresent
+          # Skip docker-init: users and config are provided below, nothing to generate.
+          command: ["/usr/bin/clickhouse", "server", "--config-file=/etc/clickhouse-server/config.xml"]
+          ports:
+            - { name: native, containerPort: 9000 }
+            - { name: http, containerPort: 8123 }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: ["ALL"] }
+          resources:
+            requests: { cpu: 100m, memory: 512Mi }
+            limits: { memory: 1536Mi }
+          readinessProbe:
+            httpGet: { path: /ping, port: http }
+            periodSeconds: 10
+          livenessProbe:
+            httpGet: { path: /ping, port: http }
+            initialDelaySeconds: 20
+            periodSeconds: 20
+          volumeMounts:
+            - { name: data, mountPath: /var/lib/clickhouse }
+            - { name: config, mountPath: /etc/clickhouse-server/config.d/zz-demo.xml, subPath: server.xml, readOnly: true }
+            - { name: config, mountPath: /config, readOnly: true }
+            - { name: default-user, mountPath: /etc/clickhouse-server/users.d/default.xml, subPath: default-user.xml, readOnly: true }
+            - { name: default-user, mountPath: /etc/clickhouse-client/config.xml, subPath: client.xml, readOnly: true }
+            - { name: tmp, mountPath: /tmp }
+      volumes:
+        - name: config
+          configMap: { name: clickhouse }
+        - name: default-user
+          secret: { secretName: clickhouse-default, defaultMode: 0440 }
+        - name: tmp
+          emptyDir: {}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 2Gi
+---
+# Default-deny ingress; only the demo app and Vault may reach ClickHouse.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: clickhouse-ingress
+  namespace: clickhouse
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: clickhouse
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels: { kubernetes.io/metadata.name: demo-app }
+          podSelector:
+            matchLabels: { app.kubernetes.io/name: demo-app }
+        - namespaceSelector:
+            matchLabels: { kubernetes.io/metadata.name: vault }
+          podSelector:
+            matchLabels: { app.kubernetes.io/name: vault, component: server }
+      ports:
+        - { protocol: TCP, port: 9000 }

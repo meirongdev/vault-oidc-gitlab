@@ -1,0 +1,164 @@
+# Couchbase Server Community 8.0, single node, data service only, bucket "demo".
+#  - Runs as uid 1000 under Pod Security "restricted". The image's entrypoint
+#    insists on owning /opt/couchbase/var (impossible without root/chown on a fresh
+#    PVC), so we start the runit service script directly; it supports non-root.
+#  - Accounts: built-in Administrator (break-glass only, password in .secrets/) and
+#    a local "vault" user that Vault rotates (database/rotate-root). Community
+#    Edition has just three roles (admin, ro_admin, bucket_full_access) and a
+#    20-user limit, so Vault's account must be "admin" and app users get
+#    bucket_full_access[demo]. Enterprise: security_admin + collection-level roles.
+#  - scripts/couchbase.sh runs bootstrap.sh in the pod (passwords on stdin).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: couchbase
+  namespace: couchbase
+data:
+  bootstrap.sh: |
+    #!/bin/bash
+    # Idempotent: initialise node + cluster, create bucket "demo", create the
+    # "vault" user. stdin: line 1 Administrator password, line 2 the vault
+    # bootstrap password (empty once Vault has rotated it).
+    set -euo pipefail
+    IFS= read -r ADMIN_PW
+    IFS= read -r VAULT_PW || true
+    NODE=couchbase-0.couchbase.couchbase.svc.cluster.local
+    URL=http://127.0.0.1:8091
+    # Credentials go through curl config "files" (process substitution), not argv.
+    auth() { printf 'user = "Administrator:%s"\n' "$ADMIN_PW"; }
+    api() { local m="$1" p="$2"; shift 2; curl -fsS -X "$m" -K <(auth) "$URL$p" "$@"; }
+    code() { curl -s -o /dev/null -w '%{http_code}' -K <(auth) "$URL$1"; }
+
+    until curl -fsS -o /dev/null "$URL/ui/index.html"; do sleep 2; done
+    if curl -fsS "$URL/pools" | grep -q '"pools":\[\]'; then
+      echo "initialising cluster on $NODE"
+      curl -fsS -X POST "$URL/clusterInit" --data hostname="$NODE" --data services=kv \
+        --data memoryQuota=256 --data username=Administrator --data port=SAME \
+        --data sendStats=false --data clusterName=demo \
+        --data-urlencode "password@"<(printf '%s' "$ADMIN_PW") >/dev/null
+    fi
+    until [ "$(code /pools/default)" = 200 ]; do sleep 2; done
+
+    if [ "$(code /pools/default/buckets/demo)" != 200 ]; then
+      echo "creating bucket demo"
+      api POST /pools/default/buckets --data name=demo --data bucketType=couchbase \
+        --data ramQuota=128 --data replicaNumber=0 --data flushEnabled=0 >/dev/null
+    fi
+    until api GET /pools/default/buckets/demo | grep -q '"status":"healthy"'; do sleep 2; done
+
+    if [ -n "$VAULT_PW" ] && [ "$(code /settings/rbac/users/local/vault)" = 404 ]; then
+      echo "creating local user vault (admin)"
+      api PUT /settings/rbac/users/local/vault --data roles=admin --data name=Vault \
+        --data-urlencode "password@"<(printf '%s' "$VAULT_PW") >/dev/null
+    fi
+    echo "bootstrap done"
+---
+# Headless: couchbase-0.couchbase.couchbase.svc.cluster.local is the node's name
+# in the cluster map that SDKs receive.
+apiVersion: v1
+kind: Service
+metadata:
+  name: couchbase
+  namespace: couchbase
+  labels:
+    app.kubernetes.io/name: couchbase
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    app.kubernetes.io/name: couchbase
+  ports:
+    - { name: rest, port: 8091, targetPort: rest }
+    - { name: kv, port: 11210, targetPort: kv }
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: couchbase
+  namespace: couchbase
+  labels:
+    app.kubernetes.io/name: couchbase
+spec:
+  serviceName: couchbase
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: couchbase
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: couchbase
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: couchbase
+          image: couchbase:community-8.0.2
+          imagePullPolicy: IfNotPresent
+          # The node's nofile limit is ~1e9; Erlang and memcached size tables by it
+          # and get OOM-killed instantly. Couchbase needs >= 200000.
+          command: ["sh", "-c", "ulimit -n 262144 && exec sh /etc/service/couchbase-server/run"]
+          ports:
+            - { name: rest, containerPort: 8091 }
+            - { name: kv, containerPort: 11210 }
+          securityContext:
+            allowPrivilegeEscalation: false
+            # Exception (.trivyignore.yaml): ns_server rewrites files under its install
+            # dir at startup (etc/couchdb/local.ini, etc/security), so the root
+            # filesystem cannot be read-only. Still non-root, no capabilities.
+            readOnlyRootFilesystem: false
+            capabilities: { drop: ["ALL"] }
+          resources:
+            requests: { cpu: 200m, memory: 512Mi }
+            limits: { memory: 1280Mi }
+          readinessProbe:
+            httpGet: { path: /ui/index.html, port: rest }
+            periodSeconds: 10
+          livenessProbe:
+            httpGet: { path: /ui/index.html, port: rest }
+            initialDelaySeconds: 60
+            periodSeconds: 20
+          volumeMounts:
+            - { name: data, mountPath: /opt/couchbase/var }
+            - { name: config, mountPath: /config, readOnly: true }
+      volumes:
+        - name: config
+          configMap: { name: couchbase }
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 2Gi
+---
+# Default-deny ingress; only the demo app and Vault may reach Couchbase.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: couchbase-ingress
+  namespace: couchbase
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: couchbase
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels: { kubernetes.io/metadata.name: demo-app }
+          podSelector:
+            matchLabels: { app.kubernetes.io/name: demo-app }
+        - namespaceSelector:
+            matchLabels: { kubernetes.io/metadata.name: vault }
+          podSelector:
+            matchLabels: { app.kubernetes.io/name: vault, component: server }
+      ports:
+        - { protocol: TCP, port: 8091 }
+        - { protocol: TCP, port: 11210 }

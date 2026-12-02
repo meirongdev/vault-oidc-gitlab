@@ -19,3 +19,16 @@ misconfigurations:
       False positive: the init script only references the $VAULT_DB_PASSWORD environment
       variable, which comes from a Secret that is deleted after Vault rotates the password.
     expired_at: 2027-06-30
+  - id: KSV-0014
+    paths: ["k8s/couchbase/couchbase.yaml"]
+    statement: >-
+      Couchbase Server (ns_server) rewrites files under its install directory at startup
+      (etc/couchdb/local.ini, etc/security). Runs as uid 1000 with no capabilities under the
+      "restricted" Pod Security Standard. Production: Couchbase Autonomous Operator.
+    expired_at: 2027-06-30
+  - id: KSV-0109
+    paths: ["k8s/redis/redis.yaml"]
+    statement: >-
+      False positive: the ConfigMap holds scripts that read $VAULT_BOOTSTRAP_PASSWORD and
+      $ACL_SAVER_PASSWORD from Secrets; users.acl stores only SHA-256 hashes, on the PVC.
+    expired_at: 2027-06-30

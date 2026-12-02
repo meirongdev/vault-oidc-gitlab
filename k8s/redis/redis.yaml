@@ -1,0 +1,183 @@
+# Redis 7.4, single instance, used as a cache by demo-app.
+#  - Every account lives in /data/users.acl on the PVC. `default` is disabled.
+#  - "vault" may only manage ACL users. Its bootstrap password (Secret
+#    redis-vault-bootstrap) is replaced by Vault (database/rotate-root) and the
+#    Secret is deleted afterwards.
+#  - Vault's redis plugin never runs ACL SAVE. Without the acl-saver sidecar a
+#    restart would drop every dynamic user AND Vault's rotated password, locking
+#    Vault out. The sidecar persists the in-memory ACLs every few seconds with an
+#    account that can run nothing but ACL SAVE.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: redis
+  namespace: redis
+data:
+  redis.conf: |
+    bind * -::*
+    port 6379
+    dir /data
+    aclfile /data/users.acl
+    acllog-max-len 128
+    # Cache only: the data is disposable (no RDB/AOF), the ACL file is not.
+    save ""
+    appendonly no
+    maxmemory 96mb
+    maxmemory-policy allkeys-lru
+  # Runs only when /data/users.acl does not exist yet (first start).
+  bootstrap-acl.sh: |
+    #!/bin/sh
+    set -eu
+    f=/data/users.acl
+    if [ -s "$f" ]; then echo "users.acl exists, keeping it"; exit 0; fi
+    : "${VAULT_BOOTSTRAP_PASSWORD:?no users.acl yet and no bootstrap password}"
+    : "${ACL_SAVER_PASSWORD:?}"
+    h() { printf '%s' "$1" | sha256sum | cut -d' ' -f1; }
+    # Passwords are stored as SHA-256 hashes (#...), never in clear text.
+    cat >"$f.tmp" <<EOF
+    user default off resetkeys resetchannels -@all
+    user vault on #$(h "$VAULT_BOOTSTRAP_PASSWORD") resetkeys resetchannels -@all +acl|setuser +acl|deluser +acl|getuser +ping
+    user acl-saver on #$(h "$ACL_SAVER_PASSWORD") resetkeys resetchannels -@all +acl|save +ping
+    EOF
+    mv "$f.tmp" "$f"
+    echo "users.acl created"
+  acl-saver.sh: |
+    #!/bin/sh
+    # Persist ACL changes made by Vault (ACL SETUSER/DELUSER) to /data/users.acl.
+    save() { redis-cli --no-auth-warning --user acl-saver ACL SAVE >/dev/null || echo "ACL SAVE failed" >&2; }
+    trap 'save; exit 0' TERM INT
+    until redis-cli --no-auth-warning --user acl-saver PING >/dev/null 2>&1; do sleep 1; done
+    echo "acl-saver: saving ACLs every ${INTERVAL:-5}s"
+    while :; do save; sleep "${INTERVAL:-5}" & wait $!; done
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: redis
+  namespace: redis
+  labels:
+    app.kubernetes.io/name: redis
+spec:
+  selector:
+    app.kubernetes.io/name: redis
+  ports:
+    - name: redis
+      port: 6379
+      targetPort: redis
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: redis
+  namespace: redis
+  labels:
+    app.kubernetes.io/name: redis
+spec:
+  serviceName: redis
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: redis
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: redis
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999
+        runAsGroup: 999
+        fsGroup: 999
+        seccompProfile: { type: RuntimeDefault }
+      initContainers:
+        - name: bootstrap-acl
+          image: redis:7.4.12
+          imagePullPolicy: IfNotPresent
+          command: ["sh", "/config/bootstrap-acl.sh"]
+          env:
+            - name: VAULT_BOOTSTRAP_PASSWORD
+              valueFrom:
+                # Deleted after Vault rotates the password; optional so restarts still work.
+                secretKeyRef: { name: redis-vault-bootstrap, key: password, optional: true }
+            - name: ACL_SAVER_PASSWORD
+              valueFrom:
+                secretKeyRef: { name: redis-acl-saver, key: password }
+          securityContext: &hardened
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: ["ALL"] }
+          volumeMounts:
+            - { name: data, mountPath: /data }
+            - { name: config, mountPath: /config, readOnly: true }
+      containers:
+        - name: redis
+          image: redis:7.4.12
+          imagePullPolicy: IfNotPresent
+          args: ["redis-server", "/config/redis.conf"]
+          ports:
+            - name: redis
+              containerPort: 6379
+          securityContext: *hardened
+          resources:
+            requests: { cpu: 20m, memory: 32Mi }
+            limits: { memory: 160Mi }
+          readinessProbe:
+            tcpSocket: { port: redis }
+            periodSeconds: 10
+          livenessProbe:
+            tcpSocket: { port: redis }
+            initialDelaySeconds: 10
+            periodSeconds: 20
+          volumeMounts:
+            - { name: data, mountPath: /data }
+            - { name: config, mountPath: /config, readOnly: true }
+        - name: acl-saver
+          image: redis:7.4.12
+          imagePullPolicy: IfNotPresent
+          command: ["sh", "/config/acl-saver.sh"]
+          env:
+            - name: REDISCLI_AUTH
+              valueFrom:
+                secretKeyRef: { name: redis-acl-saver, key: password }
+          securityContext: *hardened
+          resources:
+            requests: { cpu: 5m, memory: 8Mi }
+            limits: { memory: 32Mi }
+          volumeMounts:
+            - { name: config, mountPath: /config, readOnly: true }
+      volumes:
+        - name: config
+          configMap: { name: redis }
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 256Mi
+---
+# Default-deny ingress; only the demo app and Vault may reach Redis.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: redis-ingress
+  namespace: redis
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: redis
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels: { kubernetes.io/metadata.name: demo-app }
+          podSelector:
+            matchLabels: { app.kubernetes.io/name: demo-app }
+        - namespaceSelector:
+            matchLabels: { kubernetes.io/metadata.name: vault }
+          podSelector:
+            matchLabels: { app.kubernetes.io/name: vault, component: server }
+      ports:
+        - { protocol: TCP, port: 6379 }

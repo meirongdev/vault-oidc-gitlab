@@ -15,6 +15,9 @@ GITLAB_URL="http://${GITLAB_HOST}:8929"
 VAULT_HOST="vault.${BASE_DOMAIN}"
 VAULT_URL="http://${VAULT_HOST}:8200"
 APP_URL="http://localhost:8080"
+KAFKA_HOST="kafka.${BASE_DOMAIN}"
+KAFKA_PORT=9093
+PLUGINS_IMAGE="vault-plugins:0.1.0"
 
 GITLAB_GROUP="acme"
 VAULT_CONFIG_PROJECT="${GITLAB_GROUP}/vault-config"
@@ -44,6 +47,59 @@ secret_get_or_create() {
   local len="${2:-32}" f="$SECRETS_DIR/$1"
   if [ ! -s "$f" ]; then rand "$len" >"$f"; fi
   cat "$f"
+}
+
+# One-time password for the account Vault manages in a data store. Only needed
+# until scripts/vault-layer0.sh has handed it to Vault and Vault has rotated it
+# (database/rotate-root); then the Secret and the local copy are deleted and the
+# marker .<name>-root-rotated prevents them from ever being recreated.
+# Usage: bootstrap_secret NAME SECRET_NAME NAMESPACE
+bootstrap_secret() {
+  local name="$1" secret="$2" ns="$3"
+  [ -f "$SECRETS_DIR/.$name-root-rotated" ] && return 0
+  k -n "$ns" get secret "$secret" >/dev/null 2>&1 && return 0
+  secret_get_or_create "$name-vault-bootstrap-password" 32 >/dev/null
+  k -n "$ns" create secret generic "$secret" --from-file=password="$SECRETS_DIR/$name-vault-bootstrap-password"
+}
+
+# CPU architecture of the kind node (arm64 on Apple silicon).
+node_arch() {
+  case "$(docker info -f '{{.Architecture}}')" in
+    aarch64 | arm64) echo arm64 ;;
+    x86_64 | amd64) echo amd64 ;;
+    *) die "unsupported architecture: $(docker info -f '{{.Architecture}}')" ;;
+  esac
+}
+
+# Reviewed sha256 of a plugin binary for the node's architecture.
+plugin_sha256() {
+  local name="$1" sum
+  sum="$(awk -v f="${name}_linux_$(node_arch)" '$2 == f { print $1 }' "$ROOT_DIR/plugins/SHA256SUMS")"
+  [ -n "$sum" ] || die "no sha256 for ${name}_linux_$(node_arch) in plugins/SHA256SUMS"
+  printf '%s' "$sum"
+}
+
+# kubectl apply a manifest; if it changed the given ConfigMap of an existing
+# workload, restart that workload (config is only read at start).
+# Usage: apply_with_config NAMESPACE CONFIGMAP WORKLOAD MANIFEST
+apply_with_config() {
+  local ns="$1" cm="$2" workload="$3" manifest="$4" before after
+  before="$(k -n "$ns" get configmap "$cm" -o jsonpath='{.metadata.resourceVersion}' 2>/dev/null || true)"
+  k apply -f "$manifest"
+  after="$(k -n "$ns" get configmap "$cm" -o jsonpath='{.metadata.resourceVersion}')"
+  if [ -n "$before" ] && [ "$before" != "$after" ]; then
+    log "ConfigMap $ns/$cm changed: restarting $workload"
+    k -n "$ns" rollout restart "$workload" >/dev/null
+  fi
+}
+
+# Kafka is only reachable from the host through a port-forward (Terraform's
+# Kafka provider during bootstrap or break-glass). The hostname stays the same:
+# kafka.127.0.0.1.nip.io resolves to 127.0.0.1 on the host. Stop with kill.
+kafka_port_forward() {
+  k -n kafka port-forward svc/kafka "$KAFKA_PORT:$KAFKA_PORT" >/dev/null 2>&1 &
+  KAFKA_PF_PID=$!
+  wait_for "port-forward to Kafka on 127.0.0.1:$KAFKA_PORT" 30 nc -z 127.0.0.1 "$KAFKA_PORT"
 }
 
 require() {
