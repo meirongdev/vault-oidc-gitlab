@@ -21,9 +21,47 @@ mysql_as() { # mysql_as USER PASSWORD SQL   (password via stdin)
 mysql_root() {
   k -n mysql exec mysql-0 -- sh -c "mysql --protocol=socket -uroot -p\"\$MYSQL_ROOT_PASSWORD\" -N -e '$1' 2>/dev/null"
 }
+# Throwaway credentials always travel on stdin, never in argv.
+redis_as() { # redis_as USER PASSWORD CMD...
+  printf '%s\n' "$2" | k -n redis exec -i redis-0 -c redis -- \
+    sh -c 'read -r REDISCLI_AUTH; export REDISCLI_AUTH; exec redis-cli --no-auth-warning --user "$0" "$@"' "$1" "${@:3}" 2>&1
+}
+ch_as() { # ch_as USER PASSWORD SQL
+  printf '<config><user>%s</user><password>%s</password></config>' "$1" "$2" |
+    k -n clickhouse exec -i clickhouse-0 -- clickhouse client --config-file /dev/stdin --query "$3"
+}
+ch_admin() { k -n clickhouse exec clickhouse-0 -- clickhouse client --query "$1"; } # localhost-only default
+cb_admin() { # cb_admin PATH -> HTTP status of the Couchbase REST API (Administrator)
+  printf 'user = "Administrator:%s"\n' "$(cat "$SECRETS_DIR/couchbase-admin-password")" |
+    k -n couchbase exec -i couchbase-0 -- curl -s -o /dev/null -w '%{http_code}' -K - "http://127.0.0.1:8091$1"
+}
+# A Vault token for demo-app's own identity (what its Vault Agent gets), to test
+# what the workload can and cannot obtain.
+app_token() {
+  k -n demo-app create token demo-app --audience vault --duration 10m |
+    jq -Rn '{role: "demo-app", jwt: input}' |
+    curl -fsS -X POST --data @- "$VAULT_URL/v1/auth/kubernetes/login" | jq -r .auth.client_token
+}
+vault_post() { # vault_post TOKEN PATH JSON -> response body
+  curl -sS -X POST -H "X-Vault-Token: $1" --data "$3" "$VAULT_URL/v1/$2"
+}
+# kafka_as KEYSTORE_PEM TOOL ARGS...: run a Kafka CLI tool in the broker pod
+# with the given client key + certificate (written to the pod's tmpfs, removed after).
+kafka_as() {
+  local f="/tmp/verify-$RANDOM" rc=0
+  k -n kafka exec -i kafka-0 -c kafka -- sh -c "umask 077; cat >$f.pem; printf '%s\n' \
+    security.protocol=SSL ssl.keystore.type=PEM ssl.keystore.location=$f.pem \
+    ssl.truststore.type=PEM ssl.truststore.location=/vault/secrets/ca.pem \
+    request.timeout.ms=5000 default.api.timeout.ms=10000 >$f.properties" <<<"$1"
+  k -n kafka exec kafka-0 -c kafka -- env KAFKA_HEAP_OPTS=-Xmx96m \
+    KAFKA_LOG4J_OPTS=-Dlog4j2.configurationFile=/opt/kafka/config/tools-log4j2.yaml \
+    "/opt/kafka/bin/$2" --bootstrap-server localhost:9093 --command-config "$f.properties" "${@:3}" 2>&1 || rc=$?
+  k -n kafka exec kafka-0 -c kafka -- rm -f "$f.pem" "$f.properties"
+  return "$rc"
+}
 
 log "Network and DNS"
-issuer="$(k -n vault exec vault-0 -- wget -qO- "$GITLAB_URL/.well-known/openid-configuration" | jq -r .issuer)"
+issuer="$(k -n vault exec vault-0 -c vault -- wget -qO- "$GITLAB_URL/.well-known/openid-configuration" | jq -r .issuer)"
 check "in-cluster $GITLAB_HOST reaches GitLab, issuer matches" is "$issuer" "$GITLAB_URL"
 check "host reaches Vault at $VAULT_URL" curl -fsS "$VAULT_URL/v1/sys/health"
 
@@ -69,11 +107,91 @@ check "app accounts come from database/creds/app-rw" fails grep -qv '^v-kubernet
 check "posting a message works" curl -fsS -o /dev/null -X POST "$APP_URL/messages" --data-urlencode "author=verify" --data-urlencode "body=hello from verify.sh"
 check "cross-site POST is rejected (CSRF)" is "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Sec-Fetch-Site: cross-site' "$APP_URL/messages" -d 'author=x&body=y')" 403
 
+log "Data stores: one identity per pod and store"
+declare -A SEEN
+for _ in 1 2 3 4 5 6; do
+  w="$(curl -fsS "$APP_URL/api/whoami")" || continue
+  SEEN[$(jq -r .pod <<<"$w")]="$w"
+done
+for store in redis couchbase clickhouse; do
+  users="$(for w in "${SEEN[@]}"; do jq -r ".stores.$store.user" <<<"$w"; done | sort -u | grep -vc null || true)"
+  check "$store: each pod has its own Vault-issued user" is "$users" 2
+done
+errors="$(for w in "${SEEN[@]}"; do jq -r '.stores[] | .error // empty' <<<"$w"; done)"
+check "every store answers both pods (no card errors)" is "$errors" ""
+check "Redis users come from database/creds/cache-rw" fails grep -qv '_CACHE-RW_' <<<"$(for w in "${SEEN[@]}"; do jq -r .stores.redis.user <<<"$w"; done)"
+check "ClickHouse users come from database/creds/clickhouse-app" fails grep -qv '^v-kubernetes-clickhouse' <<<"$(for w in "${SEEN[@]}"; do jq -r .stores.clickhouse.user <<<"$w"; done)"
+
+log "Redis"
+check "the default user is disabled" grep -q NOAUTH <<<"$(k -n redis exec redis-0 -c redis -- redis-cli PING 2>&1)"
+rc="$(curl -fsS -H "X-Vault-Token: ${TOKEN[bob]}" "$VAULT_URL/v1/database/creds/cache-ro")"
+ru="$(jq -r .data.username <<<"$rc")" rp="$(jq -r .data.password <<<"$rc")"
+check "bob's cache-ro user ($ru) can read demo:*" grep -Eq '^[0-9]+$' <<<"$(redis_as "$ru" "$rp" GET demo:views)"
+check "bob's cache-ro user cannot write" grep -q NOPERM <<<"$(redis_as "$ru" "$rp" SET demo:views 0)"
+check "bob's cache-ro user cannot read keys outside demo:*" grep -q NOPERM <<<"$(redis_as "$ru" "$rp" GET other:key)"
+check "dynamic users survive a restart (acl-saver persisted them)" grep -q '_CACHE-RW_' <<<"$(k -n redis exec redis-0 -c redis -- cat /data/users.acl)"
+status "${TOKEN[bob]}" PUT "sys/leases/revoke/$(jq -r .lease_id <<<"$rc")" >/dev/null
+check "revoked Redis user can no longer authenticate" grep -Eq 'WRONGPASS|AUTH' <<<"$(redis_as "$ru" "$rp" PING)"
+
+log "Couchbase"
+# demo-app may not revoke leases; revoking its token revokes every lease it holds
+# (what happens when a pod's Vault token is revoked).
+t="$(app_token)"
+cc="$(curl -fsS -H "X-Vault-Token: $t" "$VAULT_URL/v1/database/creds/couchbase-app")"
+cu="$(jq -r .data.username <<<"$cc")"
+check "couchbase-app user ($cu) exists in Couchbase" is "$(cb_admin "/settings/rbac/users/local/$cu")" 200
+check "demo-app cannot revoke leases itself" is "$(status "$t" PUT "sys/leases/revoke/$(jq -r .lease_id <<<"$cc")")" 403
+curl -s -o /dev/null -X POST -H "X-Vault-Token: $t" "$VAULT_URL/v1/auth/token/revoke-self"
+check "revoking the token deletes its Couchbase user" is "$(cb_admin "/settings/rbac/users/local/$cu")" 404
+APP_TOKEN="$(app_token)"
+check "bob cannot get Couchbase credentials (no human role in CE)" is "$(status "${TOKEN[bob]}" GET database/creds/couchbase-app)" 403
+
+log "ClickHouse (community plugin)"
+cat_sha="$(curl -fsS -H "X-Vault-Token: ${TOKEN[alice]}" "$VAULT_URL/v1/sys/plugins/catalog/database/clickhouse-database-plugin?version=$(jq -r .data.plugin_version <<<"$(curl -fsS -H "X-Vault-Token: ${TOKEN[carol]}" "$VAULT_URL/v1/database/config/clickhouse")")" | jq -r .data.sha256)"
+check "plugin registered with the reviewed sha256 (plugins/SHA256SUMS)" is "$cat_sha" "$(plugin_sha256 vault-plugin-database-clickhouse)"
+ac="$(curl -fsS -H "X-Vault-Token: ${TOKEN[bob]}" "$VAULT_URL/v1/database/creds/analytics-ro")"
+au="$(jq -r .data.username <<<"$ac")" ap="$(jq -r .data.password <<<"$ac")"
+check "bob's analytics-ro user ($au) can SELECT demo.page_views" ch_as "$au" "$ap" "SELECT count() FROM demo.page_views"
+check "bob's analytics-ro user cannot INSERT" fails ch_as "$au" "$ap" "INSERT INTO demo.page_views (pod, path, db_user) VALUES ('bob', '/', 'bob')"
+check "bob's analytics-ro user cannot read system.users" fails ch_as "$au" "$ap" "SELECT count() FROM system.users"
+check "dynamic user carries VALID UNTIL (expires even if revocation fails)" grep -q 'VALID UNTIL' <<<"$(ch_admin "SHOW CREATE USER \`$au\`")"
+status "${TOKEN[bob]}" PUT "sys/leases/revoke/$(jq -r .lease_id <<<"$ac")" >/dev/null
+check "revoked ClickHouse user is dropped" is "$(ch_admin "SELECT count() FROM system.users WHERE name = '$au'")" 0
+ch_admin "SYSTEM FLUSH LOGS" >/dev/null 2>&1 || true
+check "session_log records logins of Vault-issued users" test "$(ch_admin "SELECT count() FROM system.session_log WHERE user LIKE 'v-kubernetes-clickhouse%' AND type = 'LoginSuccess'")" -ge 1
+
+log "Kafka (Vault PKI + mTLS + ACLs)"
+for w in "${SEEN[@]}"; do kexp="$(jq -r .stores.kafka.expires <<<"$w")"; break; done
+left=$(($(date -j -u -f '%Y-%m-%dT%H:%M:%SZ' "$kexp" +%s 2>/dev/null || date -u -d "$kexp" +%s) - $(date +%s)))
+check "demo-app's client certificate lives at most 10 minutes ($left s left)" test "$left" -le 600
+check "bob cannot issue a demo-app certificate" is "$(status "${TOKEN[bob]}" POST pki-kafka/issue/demo-app '{"common_name":"demo-app"}')" 403
+check "demo-app cannot get CN=kafka-broker from its role" is "$(status "$APP_TOKEN" POST pki-kafka/issue/demo-app '{"common_name":"kafka-broker"}')" 400
+check "demo-app cannot use the broker's role" is "$(status "$APP_TOKEN" POST pki-kafka/issue/kafka-broker '{"common_name":"kafka-broker"}')" 403
+pem() { jq -r '.data.private_key + "\n" + .data.certificate'; }
+app_pem="$(vault_post "$APP_TOKEN" pki-kafka/issue/demo-app '{"common_name":"demo-app","ttl":"2m","private_key_format":"pkcs8"}' | pem)"
+check "CN=demo-app can see its topic demo.messages" grep -qx demo.messages <<<"$(kafka_as "$app_pem" kafka-topics.sh --list)"
+check "CN=demo-app cannot create topics" fails kafka_as "$app_pem" kafka-topics.sh --create --topic other.verify --partitions 1 --replication-factor 1
+check "CN=demo-app cannot list ACLs" fails kafka_as "$app_pem" kafka-acls.sh --list
+fake="$(k -n kafka exec kafka-0 -c kafka -- sh -c 'cd /tmp && openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj /CN=kafka-acl-admin -days 1 -keyout f.key -out f.crt 2>/dev/null && cat f.key f.crt && rm -f f.key f.crt')"
+check "self-signed CN=kafka-acl-admin is rejected (untrusted CA)" fails kafka_as "$fake" kafka-topics.sh --list
+short="$(vault_post "$APP_TOKEN" pki-kafka/issue/demo-app '{"common_name":"demo-app","ttl":"3s","private_key_format":"pkcs8"}' | pem)"
+sleep 5
+check "an expired CN=demo-app certificate is rejected" fails kafka_as "$short" kafka-topics.sh --list
+broker_acls="$(kafka_as "$(k -n kafka exec kafka-0 -c kafka -- cat /vault/secrets/broker.pem)" kafka-acls.sh --list --principal User:demo-app)"
+check "demo-app's ACLs come from Terraform: prefixed demo. topics" grep -q 'name=demo., patternType=PREFIXED' <<<"$broker_acls"
+check "demo-app has no ACL outside its topic prefix" fails grep -qv -e 'name=demo., patternType=PREFIXED' -e 'User:demo-app' -e '^Current ACLs' -e '^$' <<<"$broker_acls"
+curl -s -o /dev/null -X POST -H "X-Vault-Token: $APP_TOKEN" "$VAULT_URL/v1/auth/token/revoke-self"
+
 log "Root credentials and secret hygiene"
 root="$(jq -r .root_token "$SECRETS_DIR/vault-init.json")"
 check "initial root token is revoked" is "$(status "$root" GET auth/token/lookup-self)" 403
 check "no break-glass token lying around" test ! -e "$SECRETS_DIR/break-glass-token"
 check "MySQL bootstrap password Secret is deleted" fails k -n mysql get secret mysql-vault-bootstrap
+check "Redis bootstrap password Secret is deleted" fails k -n redis get secret redis-vault-bootstrap
+check "no bootstrap password copy left in .secrets/" fails compgen -G "$SECRETS_DIR/*-vault-bootstrap-password"
+check "layer-0 state holds no private key or store password" fails grep -qE 'PRIVATE KEY|"password": "[^"]' "$SECRETS_DIR/tfstate/vault-bootstrap.tfstate"
+l1_state="$(gl_api GET "/projects/$(gl_api GET "/projects/${VAULT_CONFIG_PROJECT//\//%2F}" | jq -r .id)/terraform/state/vault-config")"
+check "layer-1 state holds no Kafka private key (ephemeral certificate)" fails grep -q 'PRIVATE KEY' <<<"$l1_state"
 check "MySQL root cannot log in over the network" fails k -n mysql exec mysql-0 -- \
   sh -c 'mysql -h127.0.0.1 -uroot -p"$MYSQL_ROOT_PASSWORD" -e "SELECT 1"'
 
@@ -90,9 +208,13 @@ probe() { # probe HOST PORT (from a throwaway pod in the default namespace)
 }
 check "control: Vault is reachable from the default namespace" is "$(probe vault.vault.svc.cluster.local 8200)" OPEN
 check "MySQL is unreachable from other namespaces" is "$(probe mysql.mysql.svc.cluster.local 3306)" BLOCKED
+check "Redis is unreachable from other namespaces" is "$(probe redis.redis.svc.cluster.local 6379)" BLOCKED
+check "Couchbase is unreachable from other namespaces" is "$(probe couchbase-0.couchbase.couchbase.svc.cluster.local 11210)" BLOCKED
+check "ClickHouse is unreachable from other namespaces" is "$(probe clickhouse.clickhouse.svc.cluster.local 9000)" BLOCKED
+check "Kafka is unreachable from other namespaces" is "$(probe kafka.kafka.svc.cluster.local 9093)" BLOCKED
 
 log "Audit trail"
-audit="$(k -n vault logs vault-0)"
+audit="$(k -n vault logs vault-0 -c vault)"
 check "audit log records bob by GitLab username" grep -q '"username":"bob"' <<<"$audit"
 check "audit log records pipeline logins (pipeline_id)" grep -q '"pipeline_id"' <<<"$audit"
 check "audit log HMACs secrets (no plaintext DB password of bob)" fails grep -qF "$db_pw" <<<"$audit"
@@ -106,7 +228,10 @@ check "main of acme/vault-config: nobody can push directly" is "$protect" 0
 
 if [ "${VERIFY_ROTATION:-0}" = "1" ]; then
   log "Credential rotation (waiting up to 7 minutes)"
-  pod="$(printf '%s\n' "${!APP_USERS[@]}" | head -1)" before="${APP_USERS[$pod]}"
+  for pod in "${!APP_USERS[@]}"; do break; done
+  before="${APP_USERS[$pod]}"
+  kafka_before="$(k -n demo-app exec "$pod" -c vault-agent -- cat /vault/secrets/kafka.json)"
+  serial_before="$(jq -r .serial_number <<<"$kafka_before")" expiry_before="$(jq -r .expiration <<<"$kafka_before")"
   rotated() {
     local now
     now="$(k -n demo-app exec "$pod" -c vault-agent -- cat /vault/secrets/db.json | jq -r .username)"
@@ -122,6 +247,25 @@ if [ "${VERIFY_ROTATION:-0}" = "1" ]; then
   until gone || [ $((SECONDS - start)) -gt 120 ]; do sleep 10; done
   check "the old account $old was dropped when its lease expired" gone
   check "the app still serves requests" curl -fsS -o /dev/null "$APP_URL/api/whoami"
+  # Kafka: the Agent re-issues the 10-minute certificate before it expires.
+  cert_rotated() {
+    local now
+    now="$(k -n demo-app exec "$pod" -c vault-agent -- cat /vault/secrets/kafka.json | jq -r .serial_number)"
+    [ -n "$now" ] && [ "$now" != "$serial_before" ]
+  }
+  start=$SECONDS
+  until cert_rotated || [ $((SECONDS - start)) -gt 600 ]; do sleep 15; done
+  check "pod $pod got a new Kafka client certificate before the old one expired" cert_rotated
+  # Same pods, no restart: once the old certificate has expired, new connections
+  # must present the new one (the app reads it on every TLS handshake).
+  until [ "$(date +%s)" -gt $((expiry_before + 30)) ]; do sleep 10; done
+  body="after certificate rotation $RANDOM"
+  published() {
+    curl -fsS -o /dev/null -X POST "$APP_URL/messages" --data-urlencode "author=verify" --data-urlencode "body=$body"
+    for _ in 1 2 3 4 5 6 7 8 9 10; do curl -fsS "$APP_URL/" | grep -qF "$body" && return 0; sleep 2; done
+    return 1
+  }
+  check "after the old certificate expired, messages still reach Kafka" published
 fi
 
 for u in alice bob carol; do curl -s -o /dev/null -X POST -H "X-Vault-Token: ${TOKEN[$u]}" "$VAULT_URL/v1/auth/token/revoke-self"; done
