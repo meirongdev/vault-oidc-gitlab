@@ -1,4 +1,5 @@
-# Vault + GitLab OIDC + dynamic MySQL credentials on kind.
+# Vault + GitLab OIDC + dynamic credentials (MySQL, Redis, Couchbase, ClickHouse,
+# Kafka mTLS) on kind.
 # `make up` builds everything from scratch (~15 min, mostly GitLab's first boot).
 SHELL := bash
 .DEFAULT_GOAL := help
@@ -7,15 +8,16 @@ KCTX := kind-vault-oidc
 VAULT_ADDR := http://vault.127.0.0.1.nip.io:8200
 
 .PHONY: help up down clean \
-        cluster gitlab gitlab-bootstrap runner mysql vault vault-bootstrap app preload \
-        verify verify-rotation demo-mr lint scan \
+        cluster gitlab gitlab-bootstrap runner mysql redis couchbase clickhouse plugins \
+        vault vault-bootstrap kafka app preload \
+        verify verify-rotation demo-mr mr-sync lint scan \
         unseal break-glass break-glass-end vault-layer0 login db-users status info
 
 help: ## Show this help
 	@awk 'BEGIN {FS = ":.*## "} /^[a-z0-9-]+:.*## / {printf "  \033[36m%-18s\033[0m %s\n", $$1, $$2}' $(MAKEFILE_LIST)
 
 # ---- lifecycle
-up: cluster gitlab gitlab-bootstrap runner mysql vault vault-bootstrap app info ## Build the whole stack
+up: cluster gitlab gitlab-bootstrap runner mysql redis couchbase clickhouse vault vault-bootstrap app info ## Build the whole stack
 down: ## Delete the kind cluster (keeps .secrets/ for inspection)
 	kind delete cluster --name vault-oidc
 clean: down ## Delete the cluster AND all generated secrets/state (irreversible)
@@ -32,10 +34,20 @@ runner: ## 4. GitLab Runner (Kubernetes executor)
 	$(S)/runner.sh
 mysql: ## 5. MySQL 8.4 with a bootstrap account for Vault
 	$(S)/mysql.sh
-vault: ## 6. Vault (Helm, Raft): init + unseal
+redis: ## 5b. Redis 7.4: ACL file, acl-saver sidecar, bootstrap account for Vault
+	$(S)/redis.sh
+couchbase: ## 5c. Couchbase CE 8.0: bucket demo, bootstrap account for Vault
+	$(S)/couchbase.sh
+clickhouse: ## 5d. ClickHouse 26.3: DBA schema + roles, bootstrap account for Vault
+	$(S)/clickhouse.sh
+plugins: ## Build the ClickHouse Vault plugin, check its sha256, scan, load into kind
+	$(S)/plugins.sh
+vault: ## 6. Vault (Helm, Raft) with the plugin directory: init + unseal
 	$(S)/vault.sh
-vault-bootstrap: ## 7. Layer 0 + first layer 1 apply, push acme/vault-config, revoke root
+vault-bootstrap: ## 7. Layer 0, Kafka, first layer 1 apply, push acme/vault-config, revoke root
 	$(S)/vault-bootstrap.sh
+kafka: ## (part of 7) Kafka 4.4 KRaft, mTLS with Vault PKI; needs layer 0
+	$(S)/kafka.sh
 app: ## 8. Build, scan and deploy demo-app
 	$(S)/app.sh
 preload: ## (optional, after `cluster`) Pull images on the host, load into kind
@@ -48,6 +60,9 @@ verify-rotation: ## verify + wait for an app credential rotation (~6 min)
 	VERIFY_ROTATION=1 $(S)/verify.sh
 demo-mr: ## bob opens an MR, alice reviews, merges and applies (GitLab API)
 	$(S)/demo-mr.sh
+mr-sync: ## Propose vault-config/ files as an MR: make mr-sync TITLE="..." FILES="kafka.tf ..."
+	@test -n "$(FILES)" -a -n "$(TITLE)" || { echo 'usage: make mr-sync TITLE="..." FILES="a.tf b.tf"' >&2; exit 1; }
+	$(S)/mr-sync.sh "$(TITLE)" $(FILES)
 lint: ## terraform fmt/validate, kubeconform, shellcheck, gitleaks, trivy config
 	$(S)/lint.sh
 scan: ## Trivy image scan + CycloneDX SBOM for demo-app
@@ -71,7 +86,7 @@ db-users: ## MySQL accounts right now (Vault-generated ones start with v-)
 	@kubectl --context $(KCTX) -n mysql exec mysql-0 -- sh -c \
 	  'mysql --protocol=socket -uroot -p"$$MYSQL_ROOT_PASSWORD" -t -e "SELECT user, host, max_user_connections FROM mysql.user WHERE user NOT LIKE \"mysql.%\" ORDER BY user" 2>/dev/null'
 status: ## Pods and Vault seal status
-	@for ns in gitlab gitlab-runner vault mysql demo-app; do \
+	@for ns in gitlab gitlab-runner vault mysql redis couchbase clickhouse kafka demo-app; do \
 	  kubectl --context $(KCTX) -n $$ns get pods --no-headers | sed "s/^/$$ns  /"; done
 	@curl -s $(VAULT_ADDR)/v1/sys/seal-status | jq -c '{sealed, version, t, n}'
 info: ## URLs and where the demo credentials live
@@ -79,4 +94,6 @@ info: ## URLs and where the demo credentials live
 	@echo "Vault UI  $(VAULT_ADDR)   (method: OIDC, role: gitlab)"
 	@echo "demo-app  http://localhost:8080"
 	@echo "Users     alice=vault-admins  bob=app-team  carol=dba  eve=no team (denied by Vault)"
+	@echo "Stores    MySQL, Redis, Couchbase, ClickHouse (dynamic users), Kafka (mTLS, Vault PKI)"
+	@echo "          break-glass only: .secrets/couchbase-admin-password, ClickHouse default@localhost"
 	@echo "          passwords: jq . .secrets/gitlab-users.json"
