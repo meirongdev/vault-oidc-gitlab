@@ -38,6 +38,29 @@ spec:
           {{- with secret "database/creds/app-rw" -}}
           {"username":{{ .Data.username | toJSON }},"password":{{ .Data.password | toJSON }},"lease_id":{{ .LeaseID | toJSON }},"lease_duration":{{ .LeaseDuration }}}
           {{- end -}}
+        # One short-lived identity per data store (same JSON shape as db.json).
+        vault.hashicorp.com/agent-inject-secret-redis.json: "database/creds/cache-rw"
+        vault.hashicorp.com/agent-inject-template-redis.json: |
+          {{- with secret "database/creds/cache-rw" -}}
+          {"username":{{ .Data.username | toJSON }},"password":{{ .Data.password | toJSON }},"lease_id":{{ .LeaseID | toJSON }},"lease_duration":{{ .LeaseDuration }}}
+          {{- end -}}
+        vault.hashicorp.com/agent-inject-secret-couchbase.json: "database/creds/couchbase-app"
+        vault.hashicorp.com/agent-inject-template-couchbase.json: |
+          {{- with secret "database/creds/couchbase-app" -}}
+          {"username":{{ .Data.username | toJSON }},"password":{{ .Data.password | toJSON }},"lease_id":{{ .LeaseID | toJSON }},"lease_duration":{{ .LeaseDuration }}}
+          {{- end -}}
+        vault.hashicorp.com/agent-inject-secret-clickhouse.json: "database/creds/clickhouse-app"
+        vault.hashicorp.com/agent-inject-template-clickhouse.json: |
+          {{- with secret "database/creds/clickhouse-app" -}}
+          {"username":{{ .Data.username | toJSON }},"password":{{ .Data.password | toJSON }},"lease_id":{{ .LeaseID | toJSON }},"lease_duration":{{ .LeaseDuration }}}
+          {{- end -}}
+        # Kafka client certificate CN=demo-app (10 min). The Agent re-issues it
+        # before expiry; the app reads it on every TLS handshake.
+        vault.hashicorp.com/agent-inject-secret-kafka.json: "pki-kafka/issue/demo-app"
+        vault.hashicorp.com/agent-inject-template-kafka.json: |
+          {{- with secret "pki-kafka/issue/demo-app" "common_name=demo-app" -}}
+          {"certificate":{{ .Data.certificate | toJSON }},"private_key":{{ .Data.private_key | toJSON }},"issuing_ca":{{ .Data.issuing_ca | toJSON }},"serial_number":{{ .Data.serial_number | toJSON }},"expiration":{{ .Data.expiration }}}
+          {{- end -}}
         # Static config owned by acme/app-team -> /vault/secrets/config.json
         vault.hashicorp.com/agent-inject-secret-config.json: "kv/data/demo-app/config"
         vault.hashicorp.com/agent-inject-template-config.json: |
@@ -61,13 +84,15 @@ spec:
           env:
             - name: DB_ADDR
               value: mysql.mysql.svc.cluster.local:3306
+            - name: GOMEMLIMIT
+              value: 100MiB
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
             capabilities: { drop: ["ALL"] }
           resources:
-            requests: { cpu: 10m, memory: 16Mi }
-            limits: { memory: 64Mi }
+            requests: { cpu: 10m, memory: 32Mi }
+            limits: { memory: 128Mi }
           readinessProbe:
             httpGet: { path: /readyz, port: http }
             periodSeconds: 10
@@ -98,7 +123,7 @@ spec:
       targetPort: http
       nodePort: 30080
 ---
-# Egress allow-list: DNS, Vault, MySQL. Nothing else.
+# Egress allow-list: DNS, Vault and the data stores. Nothing else.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -135,3 +160,32 @@ spec:
             matchLabels: { app.kubernetes.io/name: mysql }
       ports:
         - { protocol: TCP, port: 3306 }
+    - to:
+        - namespaceSelector:
+            matchLabels: { kubernetes.io/metadata.name: redis }
+          podSelector:
+            matchLabels: { app.kubernetes.io/name: redis }
+      ports:
+        - { protocol: TCP, port: 6379 }
+    - to:
+        - namespaceSelector:
+            matchLabels: { kubernetes.io/metadata.name: couchbase }
+          podSelector:
+            matchLabels: { app.kubernetes.io/name: couchbase }
+      ports:
+        - { protocol: TCP, port: 8091 }
+        - { protocol: TCP, port: 11210 }
+    - to:
+        - namespaceSelector:
+            matchLabels: { kubernetes.io/metadata.name: clickhouse }
+          podSelector:
+            matchLabels: { app.kubernetes.io/name: clickhouse }
+      ports:
+        - { protocol: TCP, port: 9000 }
+    - to:
+        - namespaceSelector:
+            matchLabels: { kubernetes.io/metadata.name: kafka }
+          podSelector:
+            matchLabels: { app.kubernetes.io/name: kafka }
+      ports:
+        - { protocol: TCP, port: 9093 }

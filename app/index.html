@@ -23,13 +23,20 @@
   ul { list-style: none; padding: 0; margin: 0; }
   li { border-bottom: 1px solid var(--line); padding: 10px 0; }
   li small { color: var(--muted); }
+  h2 { font-size: 16px; margin: 28px 0 10px; }
+  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 12px; margin-bottom: 8px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; min-width: 0; }
+  .card h3 { font-size: 14px; margin: 0 0 6px; }
+  .card dl { display: grid; grid-template-columns: max-content 1fr; gap: 2px 10px; border: 0; padding: 0; margin: 0 0 8px; background: none; }
+  .card .ok { margin: 0; }
+  .card .bad { margin: 0; color: var(--warn); }
   @media (max-width: 560px) { form { grid-template-columns: 1fr; } }
 </style>
 </head>
 <body>
 <main>
   <h1>demo-app 留言板</h1>
-  <p class="sub">每个 Pod 使用 Vault 临时签发的 MySQL 账号；账号到期后由 Vault 删除，Agent 自动换新。</p>
+  <p class="sub">每个 Pod 对每个数据存储都使用 Vault 临时签发的独立身份：数据库账号到期后由 Vault 删除，Kafka 证书几分钟就过期，Vault Agent 自动换新。</p>
 
   {{if .Banner}}<div class="banner">{{.Banner}}</div>{{end}}
   {{if .Error}}<div class="error">{{.Error}}</div>{{end}}
@@ -51,6 +58,25 @@
 
   <ul>
     {{range .Messages}}<li>{{.Body}}<br><small>{{.Author}} · {{.CreatedAt.Format "2006-01-02 15:04:05"}}</small></li>{{end}}
+  </ul>
+
+  <h2>其他数据存储（每次刷新都做一次真实读写）</h2>
+  <div class="cards">
+    {{range .Cards}}<section class="card">
+      <h3>{{.Name}}</h3>
+      <dl>
+        <dt>Vault 路径</dt><dd>{{.Path}}</dd>
+        {{if .User}}<dt>身份</dt><dd>{{.User}}</dd>{{end}}
+        {{if .LeaseID}}<dt>租约</dt><dd>{{.LeaseID}}（TTL {{.LeaseTTL}}s）</dd>{{end}}
+        {{if .Expires}}<dt>证书到期</dt><dd>{{.Expires}}</dd>{{end}}
+      </dl>
+      {{if .Error}}<p class="bad">{{.Error}}</p>{{else}}<p class="ok">{{.Result}}</p>{{end}}
+    </section>{{end}}
+  </div>
+
+  <h2>Kafka 留言事件（topic demo.messages）</h2>
+  <ul>
+    {{range .Events}}<li>{{.Body}}<br><small>{{.Author}} · 由 {{.Pod}} 发布 · {{.At.Format "2006-01-02 15:04:05"}} UTC</small></li>{{else}}<li><small>暂无事件：发一条留言试试</small></li>{{end}}
   </ul>
 </main>
 </body>

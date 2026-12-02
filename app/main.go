@@ -1,11 +1,12 @@
 // demo-app: a tiny message board that knows nothing about Vault.
 //
-// Vault Agent (injected sidecar) renders two files into a shared tmpfs:
+// Vault Agent (injected sidecar) renders files into a shared tmpfs:
 //
 //	/vault/secrets/db.json      short-lived MySQL credentials (database/creds/app-rw)
 //	/vault/secrets/config.json  static config from kv/demo-app/config
+//	/vault/secrets/*.json       Redis, Couchbase, ClickHouse, Kafka (see stores.go)
 //
-// The app re-reads db.json whenever it changes and swaps its connection pool, so
+// The app re-reads each file whenever it changes and swaps its client, so
 // rotated credentials are picked up without a restart. Connections have a short
 // max lifetime because MySQL keeps sessions of dropped users alive.
 package main
@@ -35,81 +36,27 @@ var indexHTML string
 
 var page = template.Must(template.New("index").Parse(indexHTML))
 
-type dbCreds struct {
-	Username      string `json:"username"`
-	Password      string `json:"password"`
-	LeaseID       string `json:"lease_id"`
-	LeaseDuration int    `json:"lease_duration"`
-}
-
-// credStore owns the *sql.DB built from the credentials file.
-type credStore struct {
-	path   string
-	dbAddr string
-
-	mu       sync.Mutex
-	db       *sql.DB
-	creds    dbCreds
-	modTime  time.Time
-	issuedAt time.Time
-}
-
-func (s *credStore) get() (*sql.DB, dbCreds, time.Time, error) {
-	fi, err := os.Stat(s.path)
-	if err != nil {
-		return nil, dbCreds{}, time.Time{}, err
-	}
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	if s.db != nil && fi.ModTime().Equal(s.modTime) {
-		return s.db, s.creds, s.issuedAt, nil
-	}
-
-	raw, err := os.ReadFile(s.path)
-	if err != nil {
-		return nil, dbCreds{}, time.Time{}, err
-	}
-	var c dbCreds
-	if err := json.Unmarshal(raw, &c); err != nil {
-		return nil, dbCreds{}, time.Time{}, err
-	}
-	s.modTime = fi.ModTime()
-
-	// Re-rendered after a lease renewal but same account: keep the pool.
-	if s.db != nil && c.Username == s.creds.Username && c.Password == s.creds.Password {
-		s.creds.LeaseDuration = c.LeaseDuration
-		return s.db, s.creds, s.issuedAt, nil
-	}
-
-	cfg := mysql.NewConfig()
-	cfg.User = c.Username
-	cfg.Passwd = c.Password
-	cfg.Net = "tcp"
-	cfg.Addr = s.dbAddr
-	cfg.DBName = "demo"
-	cfg.ParseTime = true
-	cfg.Timeout = 5 * time.Second
-	cfg.ReadTimeout = 5 * time.Second
-	cfg.WriteTimeout = 5 * time.Second
-
-	db, err := sql.Open("mysql", cfg.FormatDSN())
-	if err != nil {
-		return nil, dbCreds{}, time.Time{}, err
-	}
-	db.SetMaxOpenConns(5)
-	db.SetMaxIdleConns(2)
-	db.SetConnMaxLifetime(30 * time.Second)
-
-	old := s.db
-	s.db, s.creds, s.issuedAt = db, c, fi.ModTime()
-	if old != nil {
-		go func() { time.Sleep(5 * time.Second); _ = old.Close() }()
-	}
-	// Never log the password.
-	slog.Info("database credentials loaded", "username", c.Username, "lease_id", c.LeaseID, "lease_duration", c.LeaseDuration)
-	return db, c, s.issuedAt, nil
+func newMySQL(path, addr string) *hotClient[*sql.DB] {
+	return newHotClient("mysql", path, func(c leaseCreds) (*sql.DB, error) {
+		cfg := mysql.NewConfig()
+		cfg.User = c.Username
+		cfg.Passwd = c.Password
+		cfg.Net = "tcp"
+		cfg.Addr = addr
+		cfg.DBName = "demo"
+		cfg.ParseTime = true
+		cfg.Timeout = 5 * time.Second
+		cfg.ReadTimeout = 5 * time.Second
+		cfg.WriteTimeout = 5 * time.Second
+		db, err := sql.Open("mysql", cfg.FormatDSN())
+		if err != nil {
+			return nil, err
+		}
+		db.SetMaxOpenConns(5)
+		db.SetMaxIdleConns(2)
+		db.SetConnMaxLifetime(30 * time.Second)
+		return db, nil
+	}, func(db *sql.DB) { _ = db.Close() })
 }
 
 type message struct {
@@ -130,12 +77,33 @@ type pageData struct {
 	Messages    []message
 	Error       string
 	VaultRoleDB string
+	Cards       []card
+	Events      []event
 }
 
 type app struct {
-	store      *credStore
+	store      *hotClient[*sql.DB]
+	redis      *redisStore
+	couchbase  *couchbaseStore
+	clickhouse *clickhouseStore
+	kafka      *kafkaStore
 	configPath string
 	pod        string
+}
+
+// storeCards touches every other data store in parallel, each with its own
+// deadline, so a slow or broken store only degrades its own card.
+func (a *app) storeCards(ctx context.Context, path string) []card {
+	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	cards := make([]card, 4)
+	var wg sync.WaitGroup
+	wg.Go(func() { cards[0] = a.redis.visit(ctx, a.pod) })
+	wg.Go(func() { cards[1] = a.couchbase.visit(ctx, a.pod) })
+	wg.Go(func() { cards[2] = a.clickhouse.visit(ctx, a.pod, path) })
+	cards[3], _ = a.kafka.view()
+	wg.Wait()
+	return cards
 }
 
 func (a *app) banner() string {
@@ -170,6 +138,8 @@ func (a *app) index(w http.ResponseWriter, r *http.Request) {
 	data.LeaseID, data.LeaseTTL = creds.LeaseID, creds.LeaseDuration
 	data.IssuedAt = issued.UTC().Format(time.RFC3339)
 	data.IssuedAgo = time.Since(issued).Round(time.Second).String()
+	data.Cards = a.storeCards(r.Context(), r.URL.Path)
+	_, data.Events = a.kafka.view()
 
 	if err := db.QueryRowContext(ctx, "SELECT CURRENT_USER()").Scan(&data.DBUser); err != nil {
 		slog.Error("query current user", "err", err)
@@ -226,6 +196,10 @@ func (a *app) postMessage(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "database error", http.StatusServiceUnavailable)
 		return
 	}
+	// Best effort: the message is stored; the event feeds the Kafka card.
+	if err := a.kafka.publish(ctx, event{Author: author, Body: body, Pod: a.pod, At: time.Now().UTC()}); err != nil {
+		slog.Error("publish message event", "err", err)
+	}
 	http.Redirect(w, r, "/", http.StatusSeeOther)
 }
 
@@ -245,6 +219,11 @@ func (a *app) whoami(w http.ResponseWriter, r *http.Request) {
 		status = http.StatusServiceUnavailable
 		resp["error"] = "database unavailable"
 	}
+	stores := map[string]card{}
+	for _, c := range a.storeCards(r.Context(), r.URL.Path) {
+		stores[strings.ToLower(c.Name)] = c
+	}
+	resp["stores"] = stores
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(resp)
@@ -285,12 +264,14 @@ func env(key, def string) string {
 func main() {
 	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stdout, nil)))
 
+	secrets := env("SECRETS_DIR", "/vault/secrets")
 	a := &app{
-		store: &credStore{
-			path:   env("DB_CREDS_FILE", "/vault/secrets/db.json"),
-			dbAddr: env("DB_ADDR", "mysql.mysql.svc.cluster.local:3306"),
-		},
-		configPath: env("CONFIG_FILE", "/vault/secrets/config.json"),
+		store:      newMySQL(secrets+"/db.json", env("DB_ADDR", "mysql.mysql.svc.cluster.local:3306")),
+		redis:      newRedisStore(secrets+"/redis.json", env("REDIS_ADDR", "redis.redis.svc.cluster.local:6379")),
+		couchbase:  newCouchbaseStore(secrets+"/couchbase.json", env("COUCHBASE_URL", "couchbase://couchbase-0.couchbase.couchbase.svc.cluster.local")),
+		clickhouse: newClickhouseStore(secrets+"/clickhouse.json", env("CLICKHOUSE_ADDR", "clickhouse.clickhouse.svc.cluster.local:9000")),
+		kafka:      newKafkaStore(secrets+"/kafka.json", env("KAFKA_BROKERS", "kafka.127.0.0.1.nip.io:9093"), env("KAFKA_TOPIC", "demo.messages")),
+		configPath: secrets + "/config.json",
 		pod:        env("HOSTNAME", "local"),
 	}
 
@@ -309,12 +290,13 @@ func main() {
 		Handler:           handler,
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
-		WriteTimeout:      15 * time.Second,
+		WriteTimeout:      20 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	go a.kafka.run(ctx)
 	go func() {
 		slog.Info("listening", "addr", srv.Addr)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
