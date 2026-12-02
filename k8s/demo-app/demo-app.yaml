@@ -1,0 +1,137 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: demo-app
+  namespace: demo-app
+# The app itself never talks to the Kubernetes API.
+automountServiceAccountToken: false
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: demo-app
+  namespace: demo-app
+  labels:
+    app.kubernetes.io/name: demo-app
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: demo-app
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: demo-app
+      annotations:
+        vault.hashicorp.com/agent-inject: "true"
+        vault.hashicorp.com/role: "demo-app"
+        # Sidecar only, no init container: otherwise init and sidecar each mint
+        # their own MySQL account. The app stays NotReady (/readyz) until the
+        # sidecar has rendered db.json. (The agent's persistent cache would also
+        # avoid this, but it needs the default SA token, which we don't mount.)
+        vault.hashicorp.com/agent-pre-populate: "false"
+        # Authenticate with an audience-bound (aud=vault), 10-minute projected token.
+        vault.hashicorp.com/agent-service-account-token-volume-name: "vault-token"
+        # Dynamic MySQL credentials -> /vault/secrets/db.json
+        vault.hashicorp.com/agent-inject-secret-db.json: "database/creds/app-rw"
+        vault.hashicorp.com/agent-inject-template-db.json: |
+          {{- with secret "database/creds/app-rw" -}}
+          {"username":{{ .Data.username | toJSON }},"password":{{ .Data.password | toJSON }},"lease_id":{{ .LeaseID | toJSON }},"lease_duration":{{ .LeaseDuration }}}
+          {{- end -}}
+        # Static config owned by acme/app-team -> /vault/secrets/config.json
+        vault.hashicorp.com/agent-inject-secret-config.json: "kv/data/demo-app/config"
+        vault.hashicorp.com/agent-inject-template-config.json: |
+          {{- with secret "kv/data/demo-app/config" -}}{{ .Data.data | toJSON }}{{- end -}}
+        vault.hashicorp.com/template-static-secret-render-interval: "30s"
+    spec:
+      serviceAccountName: demo-app
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: demo-app
+          image: demo-app:0.1.0
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            - name: DB_ADDR
+              value: mysql.mysql.svc.cluster.local:3306
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: ["ALL"] }
+          resources:
+            requests: { cpu: 10m, memory: 16Mi }
+            limits: { memory: 64Mi }
+          readinessProbe:
+            httpGet: { path: /readyz, port: http }
+            periodSeconds: 10
+          livenessProbe:
+            httpGet: { path: /healthz, port: http }
+            periodSeconds: 20
+      volumes:
+        - name: vault-token
+          projected:
+            sources:
+              - serviceAccountToken:
+                  path: token
+                  audience: vault
+                  expirationSeconds: 600
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: demo-app
+  namespace: demo-app
+spec:
+  type: NodePort
+  selector:
+    app.kubernetes.io/name: demo-app
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+      nodePort: 30080
+---
+# Egress allow-list: DNS, Vault, MySQL. Nothing else.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: demo-app
+  namespace: demo-app
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: demo-app
+  policyTypes: ["Ingress", "Egress"]
+  ingress:
+    - ports:
+        - { protocol: TCP, port: 8080 }
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels: { kubernetes.io/metadata.name: kube-system }
+          podSelector:
+            matchLabels: { k8s-app: kube-dns }
+      ports:
+        - { protocol: UDP, port: 53 }
+        - { protocol: TCP, port: 53 }
+    - to:
+        - namespaceSelector:
+            matchLabels: { kubernetes.io/metadata.name: vault }
+          podSelector:
+            matchLabels: { app.kubernetes.io/name: vault, component: server }
+      ports:
+        - { protocol: TCP, port: 8200 }
+    - to:
+        - namespaceSelector:
+            matchLabels: { kubernetes.io/metadata.name: mysql }
+          podSelector:
+            matchLabels: { app.kubernetes.io/name: mysql }
+      ports:
+        - { protocol: TCP, port: 3306 }

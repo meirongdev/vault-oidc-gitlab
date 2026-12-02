@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>demo-app · Vault 动态凭据</title>
+<style>
+  :root { color-scheme: light dark; --fg:#1f2328; --muted:#59636e; --line:#d1d9e0; --bg:#fff; --card:#f6f8fa; --accent:#0969da; --warn:#9a6700; }
+  @media (prefers-color-scheme: dark) { :root { --fg:#e6edf3; --muted:#9198a1; --line:#3d444d; --bg:#0d1117; --card:#151b23; --accent:#4493f8; --warn:#d29922; } }
+  * { box-sizing: border-box; }
+  body { margin:0; font:15px/1.55 system-ui, -apple-system, "PingFang SC", sans-serif; color:var(--fg); background:var(--bg); }
+  main { max-width: 760px; margin: 0 auto; padding: 24px 16px 48px; }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  .sub { color: var(--muted); margin: 0 0 20px; }
+  .banner { border-left: 3px solid var(--accent); background: var(--card); padding: 10px 14px; margin-bottom: 20px; }
+  .error { border-left: 3px solid var(--warn); background: var(--card); padding: 10px 14px; margin-bottom: 20px; }
+  dl { display: grid; grid-template-columns: max-content 1fr; gap: 6px 16px; background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 14px 16px; margin: 0 0 24px; }
+  dt { color: var(--muted); }
+  dd { margin: 0; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; overflow-wrap: anywhere; }
+  form { display: grid; grid-template-columns: 140px 1fr auto; gap: 8px; margin-bottom: 20px; }
+  input, button { font: inherit; padding: 8px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--fg); }
+  button { background: var(--accent); color: #fff; border: 0; cursor: pointer; }
+  ul { list-style: none; padding: 0; margin: 0; }
+  li { border-bottom: 1px solid var(--line); padding: 10px 0; }
+  li small { color: var(--muted); }
+  @media (max-width: 560px) { form { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<main>
+  <h1>demo-app 留言板</h1>
+  <p class="sub">每个 Pod 使用 Vault 临时签发的 MySQL 账号；账号到期后由 Vault 删除，Agent 自动换新。</p>
+
+  {{if .Banner}}<div class="banner">{{.Banner}}</div>{{end}}
+  {{if .Error}}<div class="error">{{.Error}}</div>{{end}}
+
+  <dl>
+    <dt>Pod</dt><dd>{{.Pod}}</dd>
+    <dt>MySQL 当前用户</dt><dd>{{.DBUser}}</dd>
+    <dt>Vault 路径</dt><dd>{{.VaultRoleDB}}</dd>
+    <dt>租约 ID</dt><dd>{{.LeaseID}}</dd>
+    <dt>租约 TTL</dt><dd>{{.LeaseTTL}}s</dd>
+    <dt>凭据签发于</dt><dd>{{.IssuedAt}}（{{.IssuedAgo}} 前）</dd>
+  </dl>
+
+  <form method="post" action="/messages">
+    <input name="author" maxlength="64" placeholder="名字" required>
+    <input name="body" maxlength="280" placeholder="说点什么" required>
+    <button type="submit">发送</button>
+  </form>
+
+  <ul>
+    {{range .Messages}}<li>{{.Body}}<br><small>{{.Author}} · {{.CreatedAt.Format "2006-01-02 15:04:05"}}</small></li>{{end}}
+  </ul>
+</main>
+</body>
+</html>

@@ -1,0 +1,49 @@
+# GitLab Runner chart 0.95.1 (Runner 19.6.1), Kubernetes executor.
+# The runner authentication token (glrt-...) is created by bootstrap/gitlab
+# (gitlab_user_runner) and stored in Secret gitlab-runner-token by scripts/runner.sh.
+gitlabUrl: http://gitlab.127.0.0.1.nip.io:8929/
+concurrent: 4
+checkInterval: 5
+unregisterRunners: false
+
+rbac:
+  create: true
+
+runners:
+  secret: gitlab-runner-token
+  config: |
+    [[runners]]
+      [runners.kubernetes]
+        namespace = "gitlab-runner"
+        image = "alpine:3.22"
+        privileged = false
+        allow_privilege_escalation = false
+        cpu_request = "100m"
+        memory_request = "128Mi"
+        memory_limit = "1Gi"
+        helper_memory_limit = "256Mi"
+        poll_timeout = 300
+        # Pick the helper image for the node's OS/arch (arm64 on Apple silicon).
+        helper_image_autoset_arch_and_os = true
+        [runners.kubernetes.pod_security_context]
+          run_as_non_root = false
+        [runners.kubernetes.build_container_security_context]
+          [runners.kubernetes.build_container_security_context.capabilities]
+            drop = ["NET_RAW"]
+
+securityContext:
+  runAsNonRoot: true
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: false
+  capabilities:
+    drop: ["ALL"]
+
+podSecurityContext:
+  runAsUser: 100
+  fsGroup: 65533
+  seccompProfile:
+    type: RuntimeDefault
+
+resources:
+  requests: { cpu: 50m, memory: 64Mi }
+  limits: { memory: 256Mi }

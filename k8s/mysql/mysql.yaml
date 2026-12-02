@@ -1,0 +1,158 @@
+# MySQL 8.4 LTS for the demo.
+#  - root can only log in from localhost inside the pod (MYSQL_ROOT_HOST=localhost)
+#  - the "vault" account is created by the init script below with a random
+#    password from Secret mysql-vault-bootstrap; Vault rotates it immediately
+#    (database/rotate-root) and the Secret is deleted afterwards.
+#  - schema is owned by this init script (DBA), the app's dynamic users have no DDL.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: mysql-init
+  namespace: mysql
+data:
+  01-schema.sql: |
+    CREATE TABLE IF NOT EXISTS demo.messages (
+      id         BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+      author     VARCHAR(64)  NOT NULL,
+      body       VARCHAR(280) NOT NULL,
+      created_at TIMESTAMP    NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+    INSERT INTO demo.messages (author, body)
+      VALUES ('dba', 'Schema created by the DBA-owned init script.');
+  02-vault-user.sh: |
+    #!/bin/bash
+    # Runs once, on first initialisation of the data directory.
+    # NOTE: the entrypoint *sources* this file — never `set -u` here, it would
+    # leak into docker-entrypoint.sh and abort the initialisation.
+    if [ -z "${VAULT_DB_PASSWORD:-}" ]; then
+      echo "VAULT_DB_PASSWORD not set" >&2; exit 1
+    fi
+    docker_process_sql <<-EOSQL
+      CREATE USER IF NOT EXISTS 'vault'@'%' IDENTIFIED BY '${VAULT_DB_PASSWORD}';
+      -- Just enough to manage short-lived accounts for the demo schema.
+      GRANT CREATE USER ON *.* TO 'vault'@'%';
+      GRANT ALL PRIVILEGES ON demo.* TO 'vault'@'%' WITH GRANT OPTION;
+    EOSQL
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mysql
+  namespace: mysql
+  labels:
+    app.kubernetes.io/name: mysql
+spec:
+  selector:
+    app.kubernetes.io/name: mysql
+  ports:
+    - name: mysql
+      port: 3306
+      targetPort: mysql
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: mysql
+  namespace: mysql
+  labels:
+    app.kubernetes.io/name: mysql
+spec:
+  serviceName: mysql
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: mysql
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: mysql
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999
+        runAsGroup: 999
+        fsGroup: 999
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: mysql
+          image: mysql:8.4.13
+          imagePullPolicy: IfNotPresent
+          args: ["--skip-name-resolve", "--log-error-verbosity=2"]
+          ports:
+            - name: mysql
+              containerPort: 3306
+          env:
+            - name: MYSQL_ROOT_HOST
+              value: localhost
+            - name: MYSQL_DATABASE
+              value: demo
+            - name: MYSQL_ROOT_PASSWORD
+              valueFrom:
+                secretKeyRef: { name: mysql-root, key: password }
+            - name: VAULT_DB_PASSWORD
+              valueFrom:
+                # Deleted after Vault rotates the password; optional so restarts still work.
+                secretKeyRef: { name: mysql-vault-bootstrap, key: password, optional: true }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: ["ALL"] }
+          resources:
+            requests: { cpu: 100m, memory: 512Mi }
+            limits: { memory: 1Gi }
+          readinessProbe:
+            exec:
+              command: ["sh", "-c", "mysqladmin ping --protocol=socket -uroot -p\"$MYSQL_ROOT_PASSWORD\" --silent"]
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            exec:
+              command: ["sh", "-c", "mysqladmin ping --protocol=socket -uroot -p\"$MYSQL_ROOT_PASSWORD\" --silent"]
+            initialDelaySeconds: 60
+            periodSeconds: 20
+            timeoutSeconds: 5
+          volumeMounts:
+            - { name: data, mountPath: /var/lib/mysql }
+            - { name: init, mountPath: /docker-entrypoint-initdb.d, readOnly: true }
+            - { name: run, mountPath: /var/run/mysqld }
+            - { name: tmp, mountPath: /tmp }
+      volumes:
+        - name: init
+          configMap: { name: mysql-init }
+        - name: run
+          emptyDir: {}
+        - name: tmp
+          emptyDir: {}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 2Gi
+---
+# Default-deny ingress; only the demo app and Vault may reach MySQL.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: mysql-ingress
+  namespace: mysql
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: mysql
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels: { kubernetes.io/metadata.name: demo-app }
+          podSelector:
+            matchLabels: { app.kubernetes.io/name: demo-app }
+        - namespaceSelector:
+            matchLabels: { kubernetes.io/metadata.name: vault }
+          podSelector:
+            matchLabels: { app.kubernetes.io/name: vault, component: server }
+      ports:
+        - { protocol: TCP, port: 3306 }

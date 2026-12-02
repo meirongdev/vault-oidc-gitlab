@@ -1,0 +1,106 @@
+# HashiCorp Vault chart 0.35.0 (Vault 2.2.2)
+# - Integrated Raft storage (single replica for the laptop; scale replicas to 3/5 in prod)
+# - Agent Injector for pod-local secret delivery (tmpfs, never in etcd)
+# - All pods comply with the "restricted" Pod Security Standard
+global:
+  enabled: true
+  tlsDisable: true # demo only: see "安全考量与生产化差距"
+
+injector:
+  enabled: true
+  replicas: 1
+  image:
+    repository: hashicorp/vault-k8s
+  agentImage:
+    repository: hashicorp/vault
+    tag: "2.2.2"
+  agentDefaults:
+    cpuRequest: 10m
+    cpuLimit: 200m
+    memRequest: 32Mi
+    memLimit: 64Mi
+  resources:
+    requests: { cpu: 10m, memory: 32Mi }
+    limits: { memory: 128Mi }
+  securityContext:
+    pod:
+      runAsNonRoot: true
+      runAsUser: 100
+      runAsGroup: 1000
+      fsGroup: 1000
+      seccompProfile: { type: RuntimeDefault }
+    container:
+      allowPrivilegeEscalation: false
+      readOnlyRootFilesystem: true
+      capabilities: { drop: ["ALL"] }
+
+server:
+  image:
+    repository: hashicorp/vault
+    tag: "2.2.2"
+  resources:
+    requests: { cpu: 100m, memory: 128Mi }
+    limits: { memory: 512Mi }
+  # Vault's own SA token is used for TokenReview by the Kubernetes auth method.
+  authDelegator:
+    enabled: true
+  dataStorage:
+    enabled: true
+    size: 2Gi
+  auditStorage:
+    enabled: false # audit goes to stdout (see bootstrap/vault/audit.tf)
+  statefulSet:
+    securityContext:
+      pod:
+        runAsNonRoot: true
+        runAsUser: 100
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile: { type: RuntimeDefault }
+      container:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities: { drop: ["ALL"] }
+  # The chart renders the final config into /tmp; give it a writable tmpfs.
+  volumes:
+    - name: tmp
+      emptyDir: { medium: Memory, sizeLimit: 16Mi }
+  volumeMounts:
+    - name: tmp
+      mountPath: /tmp
+  standalone:
+    enabled: false
+  ha:
+    enabled: true
+    replicas: 1
+    raft:
+      enabled: true
+      setNodeId: true
+      config: |
+        ui = true
+        cluster_name = "vault-demo"
+        disable_mlock = true
+
+        # Vault 2.x requires a token for generate-root by default. With no standing
+        # root token and the IdP possibly down, break-glass must work with the
+        # unseal-key quorum alone (attempts are still audited).
+        enable_unauthenticated_access = ["generate-root"]
+
+        listener "tcp" {
+          address         = "[::]:8200"
+          cluster_address = "[::]:8201"
+          tls_disable     = 1
+        }
+
+        storage "raft" {
+          path = "/vault/data"
+        }
+
+        service_registration "kubernetes" {}
+
+ui:
+  enabled: true
+  serviceType: NodePort
+  serviceNodePort: 30820
+  externalPort: 8200
+  publishNotReadyAddresses: true

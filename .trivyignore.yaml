@@ -1,0 +1,21 @@
+# Accepted Trivy misconfiguration findings. Every entry needs a reason and an expiry,
+# so exceptions are reviewed instead of piling up.
+misconfigurations:
+  - id: KSV-0014
+    paths: ["k8s/gitlab/gitlab.yaml"]
+    statement: >-
+      GitLab Omnibus writes to its own filesystem (runit, generated configs) and cannot run
+      with a read-only root filesystem. Production: GitLab Helm chart (cloud-native images).
+    expired_at: 2027-06-30
+  - id: KSV-0118
+    paths: ["k8s/gitlab/gitlab.yaml"]
+    statement: >-
+      GitLab Omnibus must start as root and drops privileges per service itself. The gitlab
+      namespace enforces the "baseline" Pod Security Standard instead of "restricted".
+    expired_at: 2027-06-30
+  - id: KSV-0109
+    paths: ["k8s/mysql/mysql.yaml"]
+    statement: >-
+      False positive: the init script only references the $VAULT_DB_PASSWORD environment
+      variable, which comes from a Secret that is deleted after Vault rotates the password.
+    expired_at: 2027-06-30

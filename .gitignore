@@ -1,0 +1,18 @@
+# Everything generated at bootstrap time (passwords, tokens, unseal keys) lives here.
+.secrets/
+
+# Terraform working files. Lock files (.terraform.lock.hcl) ARE committed.
+**/.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+plan.cache
+plan.json
+crash.log
+
+# Build / scan output, tool caches
+app/bin/
+reports/
+.cache/
+
+.DS_Store

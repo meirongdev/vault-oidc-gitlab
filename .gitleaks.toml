@@ -1,0 +1,12 @@
+# gitleaks configuration (used by `make lint`, pre-commit and can be reused in CI).
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Generated at bootstrap time, gitignored, never committed"
+paths = [
+  '''^\.secrets/''',
+  '''(^|/)\.terraform/''',
+  '''^reports/''',
+  '''^\.cache/''',
+]

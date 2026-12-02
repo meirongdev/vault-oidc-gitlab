@@ -1,0 +1,23 @@
+# Single-node kind cluster. Host ports are bound to 127.0.0.1 only, so nothing
+# is reachable from the LAN. kindnet (kind >= v0.24) enforces NetworkPolicy.
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+name: vault-oidc
+nodes:
+  - role: control-plane
+    extraPortMappings:
+      # GitLab CE  -> NodePort 30929 -> Service gitlab:8929
+      - containerPort: 30929
+        hostPort: 8929
+        listenAddress: "127.0.0.1"
+        protocol: TCP
+      # Vault      -> NodePort 30820 -> Service vault-ui:8200
+      - containerPort: 30820
+        hostPort: 8200
+        listenAddress: "127.0.0.1"
+        protocol: TCP
+      # demo-app   -> NodePort 30080 -> Service demo-app:8080
+      - containerPort: 30080
+        hostPort: 8080
+        listenAddress: "127.0.0.1"
+        protocol: TCP
