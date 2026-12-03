@@ -141,3 +141,24 @@ test_alias_outside_access_vault_is_denied if {
 test_reviewer_is_told_about_access_changes if {
 	count({m | some m in warn with input as plan([alias_rc("access/vault/dba")])}) == 1
 }
+
+test_mfa_reset_is_an_operator_exception_only if {
+	doc := `path "identity/mfa/method/totp/admin-destroy" { capabilities = ["update"] }
+path "identity/mfa/method/totp/admin-generate" { capabilities = ["update"] }`
+	count(denied(plan([policy_rc("vault-operator", doc)]))) == 0
+	count(denied(plan([policy_rc("dba", doc)]))) == 2
+	count(denied(plan([policy_rc("vault-operator", `path "identity/mfa/login-enforcement/*" { capabilities = ["delete"] }`)]))) > 0
+}
+
+test_operator_cannot_create_entities_or_aliases if {
+	entity := `path "identity/entity" {
+  capabilities = ["create", "update"]
+  allowed_parameters = { "name" = [], "metadata" = [] }
+}`
+	count(denied(plan([policy_rc("vault-operator", entity)]))) > 0
+	alias := `path "identity/entity-alias" {
+  capabilities = ["create", "update"]
+  allowed_parameters = { "name" = [], "canonical_id" = [], "mount_accessor" = ["auth_oidc_1234"] }
+}`
+	count(denied(plan([policy_rc("vault-operator", alias)]))) > 0
+}

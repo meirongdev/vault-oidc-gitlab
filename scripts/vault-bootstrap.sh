@@ -6,7 +6,8 @@
 #   3. seed kv/demo-app/config
 #   4. layer 1 (vault-config) first apply, state stored in GitLab
 #   5. push vault-config to GitLab acme/vault-config, protect main
-#   6. revoke the root token — from now on: MRs, or `make break-glass`
+#   6. enroll everyone who may sign in in Vault Login MFA (layer 0 requires it)
+#   7. revoke the root token — from now on: MRs, or `make break-glass`
 source "$(dirname "$0")/lib.sh"
 require terraform jq curl git vault rsync kubectl nc
 
@@ -75,6 +76,14 @@ else
 fi
 "$ROOT_DIR/scripts/gitlab-bootstrap.sh" >/dev/null
 ok "main of acme/vault-config is protected (no direct pushes, maintainers merge)"
+
+# ------------------------------------------------------------------ Vault Login MFA
+# Layer 0 makes every OIDC login ask for a Vault TOTP code. Enroll the members of
+# access/vault/* while the root token exists (it creates their entities too);
+# later arrivals are enrolled by a vault admin (make vault-mfa-enroll).
+mapfile -t people < <(vault_people)
+[ "${#people[@]}" -gt 0 ] || die "nobody in access/vault/*: run make gitlab-bootstrap"
+"$ROOT_DIR/scripts/vault-mfa-enroll.sh" "${people[@]}"
 
 # ------------------------------------------------------------------ revoke root
 log "Revoking the initial root token"

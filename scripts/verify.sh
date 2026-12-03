@@ -125,6 +125,26 @@ check "root (instance admin, no authorization group) is rejected by Vault too" g
 oidc_role="$(curl -fsS -H "X-Vault-Token: ${TOKEN[alice]}" "$VAULT_URL/v1/auth/oidc/role/gitlab")"
 check "the OIDC role admits only groups under access/vault/" is "$(jq -c .data.bound_claims.groups <<<"$oidc_role")" '["access/vault/*"]'
 
+log "Vault Login MFA: a second factor GitLab never sees"
+vget() { curl -fsS -H @<(printf 'X-Vault-Token: %s\n' "${TOKEN[alice]}") "$VAULT_URL/v1/$1"; }
+oidc_accessor="$(vget sys/auth | jq -r '.data["oidc/"].accessor')"
+check "every login on auth/oidc needs a Vault TOTP code, and only those (machine logins do not)" \
+  is "$(vget identity/mfa/login-enforcement/people-oidc | jq -c '[.data.auth_method_accessors, .data.auth_method_types, .data.identity_group_ids, .data.identity_entity_ids]')" \
+  "[[\"$oidc_accessor\"],[],[],[]]"
+check "GitLab sign-in alone (right password and GitLab code) gets no Vault token" \
+  grep -q "Vault requires its own second factor" <<<"$(VAULT_OTP=- login_error bob)"
+check "a wrong Vault code is refused" grep -q "Vault rejected the MFA code" <<<"$(VAULT_OTP=000000 login_error bob)"
+check "bob signs in again with the right code (resets the wrong-code count)" "$ROOT_DIR/scripts/oidc-login.sh" bob
+mfa_caps="$(jq -n '{paths: ["identity/mfa/method/totp/admin-generate", "identity/entity", "identity/entity-alias", "identity/mfa/login-enforcement/people-oidc"]}' |
+  curl -fsS -H @<(printf 'X-Vault-Token: %s\n' "${TOKEN[alice]}") --data @- "$VAULT_URL/v1/sys/capabilities-self")"
+check "a vault admin may replace a person's seed, but not create entities or aliases" \
+  is "$(jq -c '[.["identity/mfa/method/totp/admin-generate"], .["identity/entity"], .["identity/entity-alias"]] | map(sort)' <<<"$mfa_caps")" \
+  '[["update"],["list","read"],["list","read"]]'
+check "nobody below root can change the enforcement: not a vault admin" \
+  is "$(jq -c '.["identity/mfa/login-enforcement/people-oidc"] | sort' <<<"$mfa_caps")" '["list","read"]'
+check "... and not the vault-config pipeline (its apply policy has no identity/mfa or auth mount access)" \
+  fails grep -Eq '"(identity/(mfa|\*)|sys/auth|\*")' <<<"$(vget sys/policies/acl/vault-config-apply | jq -r .data.policy | grep -v '^\s*#')"
+
 log "Least privilege"
 check "alice can read policies" is "$(status "${TOKEN[alice]}" GET sys/policies/acl/demo-app)" 200
 check "alice cannot write policies (changes go through MRs)" is "$(status "${TOKEN[alice]}" PUT sys/policies/acl/pwn '{"policy":"path \"*\" {capabilities=[\"sudo\"]}"}')" 403

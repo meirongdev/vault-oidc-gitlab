@@ -78,6 +78,23 @@ totp_secret() {
   jq -er --arg u "$1" '.[$u] // empty' "$f" || die "no TOTP secret for $1"
 }
 
+# Vault Login MFA seed of a person (scripts/vault-mfa-enroll.sh). Demo only:
+# in real life it lives in the person's authenticator and nowhere else.
+vault_totp_secret() {
+  local f="$SECRETS_DIR/vault-totp.json"
+  [ -s "$f" ] || die "no .secrets/vault-totp.json; run: make vault-mfa-enroll AS=$1"
+  jq -er --arg u "$1" '.[$u] // empty' "$f" || die "$1 is not enrolled in Vault Login MFA (make vault-mfa-enroll AS=$1)"
+}
+
+# People who may sign in to Vault: active direct members of the access/vault/*
+# leaf groups (bound_claims admits nobody else), one username per line.
+vault_people() {
+  local gid
+  for gid in $(gl_api GET "/groups/access%2Fvault/descendant_groups?per_page=100" | jq -r '.[].id'); do
+    gl_api GET "/groups/$gid/members?per_page=100" | jq -r '.[] | select(.state == "active" and (.bot // false | not)) | .username'
+  done | sort -u
+}
+
 # Read a value from .secrets, or generate + persist it on first use.
 secret_get_or_create() {
   local len="${2:-32}" f="$SECRETS_DIR/$1"
@@ -163,6 +180,28 @@ gl_api_as() {
 gl_api() {
   local method="$1" path="$2"; shift 2
   gl_api_as "$(gitlab_token)" "$method" "$path" "$@"
+}
+
+# Vault API call; the token goes to curl through a file descriptor, never argv.
+# Usage: vault_api_as TOKEN METHOD PATH [curl args...]
+vault_api_as() {
+  local token="$1" method="$2" path="$3"; shift 3
+  curl -fsS -X "$method" -H @<(printf 'X-Vault-Token: %s\n' "$token") "$@" "$VAULT_URL/v1/$path"
+}
+
+# Vault LIST where "nothing there" (Vault answers 404) is an empty result, {}.
+# Any other error stops the caller: a lockout must not read a 403 as "nobody".
+# Usage: vault_list_as TOKEN PATH
+vault_list_as() {
+  local out code
+  out="$(curl -sS -w '\n%{http_code}' -X LIST -H @<(printf 'X-Vault-Token: %s\n' "$1") "$VAULT_URL/v1/$2")" ||
+    die "Vault LIST $2: request failed"
+  code="${out##*$'\n'}"
+  case "$code" in
+    200) printf '%s\n' "${out%$'\n'*}" ;;
+    404) echo '{}' ;;
+    *) die "Vault LIST $2: HTTP $code" ;;
+  esac
 }
 
 # Wait until a command succeeds. Usage: wait_for "description" timeout_seconds cmd...

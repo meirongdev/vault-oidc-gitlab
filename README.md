@@ -28,7 +28,7 @@
 | Docker（Docker Desktop / OrbStack） | 至少给 VM 分配 **12 GB 内存**（GitLab 约 3 GB，数据存储合计约 2.5 GB） |
 | kind, kubectl, helm (v3/v4) | 集群与 Vault/Runner 安装 |
 | terraform ≥ 1.11 | 需要 write-only 参数与 ephemeral 变量 |
-| vault CLI, git, rsync, curl, jq, openssl, nc, python3 | 脚本依赖（python3 只用于计算 GitLab 两步验证码） |
+| vault CLI, git, rsync, curl, jq, openssl, nc, python3 | 脚本依赖（python3 用于计算两步验证码和 break-glass 解码） |
 | 可选：kubeconform、gitleaks、pre-commit | 本机没装 shellcheck/trivy 时，`make lint` 会改用镜像运行 |
 
 ## 快速开始
@@ -61,6 +61,8 @@ make info      # 地址与账号
 
 密码在 `jq . .secrets/gitlab-users.json`。GitLab 对所有人（含管理员）强制两步验证，引导时已为 root 和演示用户登记 TOTP，种子在 `.secrets/gitlab-totp.json`：浏览器登录时用 `make otp AS=bob` 取当前验证码，`make login` 和 `verify.sh` 会自动计算。同一用户 30 秒内只能用一次验证码，所以脚本连续登录同一用户时会等到下一个窗口。管理员进入 Admin Area 前要重新认证（Admin Mode），管理 API 只认带 `admin_mode` scope 的 PAT。
 
+登录 Vault 还要第二个验证码（Vault Login MFA）：过了 GitLab 之后，Vault 再要一个由 Vault 自己生成种子的 TOTP 码，GitLab 不知道这个种子。引导时已为 `access/vault/*` 的成员登记，演示种子在 `.secrets/vault-totp.json`：浏览器登录时用 `make vault-otp AS=bob` 取码，脚本会自动计算。新人加进授权组后，先自己登录一次（停在 MFA 这一步，Vault 由此建好他的实体），再由 Vault 管理员 `make vault-mfa-enroll AS=<user>` 登记；换手机或种子可能泄露时加 `REENROLL=1` 重置（输错只会被限速约 30 秒，不会锁定）。设计见 [docs/design.md](docs/design.md)「Vault Login MFA」。
+
 ## 常用操作
 
 ```bash
@@ -69,7 +71,7 @@ eval "$(make -s login AS=bob)"
 vault read database/creds/readonly          # 拿到一个临时 MySQL 账号
 make db-users                               # 查看当前存在的 MySQL 账号
 
-# 浏览器里登录：Vault UI → OIDC → Sign in with GitLab（验证码：make otp AS=bob）
+# 浏览器里登录：Vault UI → OIDC → Sign in with GitLab（GitLab 验证码：make otp AS=bob，之后 Vault 的验证码：make vault-otp AS=bob）
 # CLI：vault login -method=oidc role=gitlab （回调 http://localhost:8250/oidc/callback）
 ```
 
@@ -134,6 +136,7 @@ make clean             # 删除集群和全部生成的密钥/状态
 - **GitLab 登录**：对所有人（含管理员）强制两步验证、无宽限期，Admin Mode 已开启；root 和演示用户都已登记 2FA；不带 `admin_mode` scope 的 root PAT 调不了管理 API；密码正确但验证码错误时 GitLab 拒绝登录。
 - **GitLab 授权与实例设置**：普通用户不能建顶级组，Public 受限，会话 8 小时，feed token 关闭；`access` 的 Owner 只有被封禁的 `access-owner`，`access/vault` 没有直接成员，叶子组成员都是 Guest，alice 的 PAT 也不能往授权组加人；vault-config 的项目成员正确；凭据盘点没有违规项。
 - **身份**：alice/bob/carol 的 OIDC 登录分别映射到正确的策略；eve（只在代码协作组）和 root 能通过 GitLab 登录，但被 Vault 拒绝。
+- **Vault Login MFA**：强制规则只作用于 `auth/oidc`（流水线和 Pod 的登录不受影响）；只过了 GitLab 拿不到 Vault token；Vault 验证码错误被拒；Vault 管理员能重置别人的种子，但不能建实体或别名，也改不了强制规则；流水线的 apply 策略碰不到 `identity/mfa` 和 auth 挂载点。
 - **最小权限**：alice 不能写策略、不能读密钥、不能关闭审计、不能给自己的实体加策略；bob 拿不到 `app-rw`/`dba-admin`；carol 读不了 KV。
 - **动态凭证**：bob 的 readonly 账号能 `SELECT`、不能 `INSERT`；撤销 lease 后账号立即从 MySQL 消失；carol 的 `dba-admin` 有效期为 30 分钟。
 - **应用**：两个 Pod 使用各自独立的 MySQL 账号；跨站 POST 被拒（CSRF）。

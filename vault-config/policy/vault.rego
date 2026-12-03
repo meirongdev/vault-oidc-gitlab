@@ -44,6 +44,8 @@ exceptions := {"vault-operator": {
 	"auth/token/accessors": {"sudo"},
 	"auth/token/lookup-accessor": {"update"},
 	"auth/token/revoke-accessor": {"update"},
+	"identity/mfa/method/totp/admin-generate": {"update"},
+	"identity/mfa/method/totp/admin-destroy": {"update"},
 }}
 
 without_comments(doc) := regex.replace(doc, `(?m)^\s*#.*$`, "")

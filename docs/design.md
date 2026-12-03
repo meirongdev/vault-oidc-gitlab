@@ -438,7 +438,7 @@ GitLab 在 Vault 的可信计算基里：谁能让 GitLab 替他签发 ID token 
 | 身份 | 只有实例管理员能建顶级组（`can_create_group = false`）；授权组不删除、不改名 | `access` 被删或改名后，有人抢注同名路径给自己授权 | 2 | 已实施 |
 | 身份 | 会话 8 小时，从登录时算起，活跃也不续期（`session_expire_delay` = 480，`session_expire_from_init`） | 偷来的 cookie 长期可用 | 2 | 已实施 |
 | 身份 | 凭据盘点：`make gitlab-creds` 列出并按规则吊销（PAT 超过 7 天、核心人员的 `api` PAT、没有过期时间的 SSH key 等），`make verify` 检查没有违规项；关闭 feed token（见「GitLab 权限分级」） | 偷到会话后留下的 PAT、SSH key 后门；CE 没有最长有效期设置（Ultimate 功能） | 6 | 已实施 |
-| 身份 | Vault Login MFA：`auth/oidc` 强制 TOTP，种子存在 Vault，配置放 Layer 0（见下文） | GitLab 被攻破、会话被盗或有人被加进 GitLab 群组后，以人员身份登录 Vault | 2 | 待实施 |
+| 身份 | Vault Login MFA：`auth/oidc` 强制 TOTP，种子存在 Vault，配置放 Layer 0（见下文） | GitLab 被攻破、会话被盗或有人被加进 GitLab 群组后，以人员身份登录 Vault | 2 | 已实施 |
 | 身份 | WebAuthn 硬件密钥代替 TOTP | 钓鱼页面实时转发验证码；TOTP 种子和密码放在一起 | 2 | 上生产时 |
 | 身份 | 人员身份由企业 IdP 签发，GitLab 和 Vault 的群组都从 IdP 同步（见「身份提供方演进」） | 在 GitLab 里改群组成员即可提权；GitLab 失守时所有工具的人员登录一起失守 | 2 | 上生产时 |
 | 网络 | GitLab 的 HTTPS 和 SSH 只对 VPN、零信任代理和 runner 开放 | 泄漏的 PAT、SSH key、cookie 在公司网络外使用（CE 不能按单个凭据限 IP；群组 IP 限制要 Premium，也只按网段） | 7 | 上生产时 |
@@ -462,22 +462,41 @@ GitLab 在 Vault 的可信计算基里：谁能让 GitLab 替他签发 ID token 
 **实施顺序**
 
 1. 只改本仓库、成本低（分支 `feat/gitlab-hardening`，2026-12-03 已完成）：统一授权组树、禁止建顶级组、会话 8 小时、凭据盘点、Runner 拆分、CI 角色的 `token_bound_cidrs`、conftest 检查、一键封禁、break-glass 的一次性密码不进命令行参数。
-2. 让 GitLab 失守时人员登录不进 Vault，并能随时断开：Vault Login MFA（同时按人员清单预建实体，为更换 IdP 铺路）、`gitlab-disconnect` / `gitlab-reconnect`、Vault 清单比对，加上下面的本地实测。
+2. 让 GitLab 失守时人员登录不进 Vault，并能随时断开：Vault Login MFA（已实施；实体由 Vault 在首次登录时建好，为更换 IdP 铺路）、`gitlab-disconnect` / `gitlab-reconnect`、Vault 清单比对，加上下面的本地实测。
 3. 上生产前：收紧网络入口并加零信任代理，审计送 SIEM，接入企业 IdP 和 WebAuthn，所有项目推广操作分级。
 4. 签名 apply：唯一能把 GitLab 移出 Vault 写路径的措施，改动最大，先单独写设计再实施。
 
-**Vault Login MFA**（设计，待实施）
+**Vault Login MFA**（第 2 批，已实施）
 
-目标：即使 GitLab 被攻破、某人的 GitLab 会话被盗，或有人被加进 GitLab 群组，也登录不了 Vault 的人员角色。
+目标：即使 GitLab 被攻破、某人的 GitLab 会话被盗，或有人被加进 GitLab 群组，也登录不了 Vault 的人员角色。Vault 社区版自带 Login MFA（本机 Vault 2.2.2：`identity/mfa/method/totp`、`identity/mfa/login-enforcement`）。
 
-- 方法：Vault 社区版自带 Login MFA，本机 Vault 2.2.2 已确认有 `identity/mfa/method/totp` 和 `identity/mfa/login-enforcement`。建一个 TOTP 方法和一条 enforcement，按 mount accessor 作用于 `auth/oidc`，这个挂载点下的所有角色都要第二因素。
-- 配置放 Layer 0：apply 策略没有 `identity/mfa/*` 权限，流水线删不掉它。
-- 登记：TOTP 种子由 Vault 生成并保存（`identity/mfa/method/totp/admin-generate`），由 vault-operator 发给本人，GitLab 不知道这个种子。新成员加进 GitLab 群组后，还要 Vault 管理员登记才能登录，等于多了一道审批。登记和销毁种子的权限只给 vault-operator，并在审计里告警。
-- 待确认：`admin-generate` 需要实体 ID，而实体在首次登录时创建。开启 enforcement 后首次登录会停在 MFA 这一步，实现时要确认这时实体是否已经建好；没有的话，就用 Terraform 按 GitLab 用户 ID（`sub`）预建实体和别名。
-- 登录流程：OIDC 回调后 Vault 先返回 `mfa_requirement`，客户端把验证码提交到 `sys/mfa/validate` 才拿到 token。Vault UI 和 `vault login -method=oidc` 会提示输入，`scripts/oidc-login.sh` 要补上这一步。demo 用户的种子和 GitLab 的一样放在 `.secrets/`（演示简化）。
-- 代价：人员登录要输两次验证码（GitLab 一次，Vault 一次）。生产上可用 Duo、Okta 推送，或人员改走企业 IdP 后由 IdP 统一做 MFA。
-- 局限：只保护人员登录，不保护写路径。apply 能写 Kubernetes 角色，runner 又在同一集群，恶意作业可以走 Kubernetes 登录；写路径只能靠签名 apply。
-- 验证：bob 只过了 GitLab 验证码时，Vault 返回 MFA 要求，拿不到 token；Vault 验证码错误时被拒；正确时拿到的策略不变；apply 策略写 `identity/mfa/*` 返回 403。
+| 部分 | 设计 | 原因 |
+| --- | --- | --- |
+| 方法与强制规则 | Layer 0（`bootstrap/vault/mfa.tf`）：一个 TOTP 方法（30 秒、6 位、SHA1，常见认证器都支持；`skew = 1` 容忍前后一个周期的码；`max_validation_attempts = 5`，是限速不是锁定，见实测 5）；一条 login enforcement `people-oidc`，按 mount accessor 只作用于 `auth/oidc` | apply 策略没有 `identity/mfa/*`，也不能启用或禁用 auth 挂载点，流水线改不了、删不掉，也不能另起一个不受强制的 OIDC 挂载点；按挂载点生效，apply 新建的 OIDC 角色同样要过 MFA；流水线和 Pod 走 `auth/gitlab-ci`、`auth/kubernetes`，不受影响 |
+| 实体 | 由 Vault 自己建：某人第一次尝试登录时，Vault 在要求 MFA 之前就按 GitLab 签名的 `sub` 建好实体和别名（实测 1）。只有引导和 break-glass 时由 root 预建 | 别名是"GitLab 用户 → Vault 实体"的绑定，谁能建别名谁就能改绑定：管理员给一个还没登录过的 dba 新人的 GitLab ID 预建别名、挂到自己的实体上，新人登录后外部组成员关系按新人的 claim 刷新到这个实体，管理员手上的 token 立刻带上 dba 策略（身份策略在请求时计算）。所以 vault-operator 不给 `identity/entity`、`identity/entity-alias` 的写权限 |
+| 登记 | `make vault-mfa-enroll AS=<user>`，由 vault-admins 执行，用 `admin-generate` 生成种子交给本人。没有实体的人：先让本人登录一次（停在 MFA 这一步），再登记 | 种子只在 Vault 和本人手里，GitLab 不知道；新人加进授权组后还要 Vault 管理员登记才能登录，等于多一道审批 |
+| 重置（换手机、丢手机、种子可能泄露） | `make vault-mfa-enroll AS=<user> REENROLL=1`：先 `admin-destroy` 再生成 | 对已有种子的实体，`admin-generate` 不覆盖，只返回警告（实测 3），所以重置必须显式 destroy，审计里能看到 |
+| 权限 | vault-operator 增加 `identity/mfa/method/totp/admin-generate`、`admin-destroy` 的 update，列为 conftest 的复核例外；实体写权限仍只允许 `disabled` | 能登记、能重置，但不能改身份绑定，也不能给任何实体加策略 |
+| 引导 | 新环境：`vault-bootstrap.sh` 在吊销初始 root token 之前，给 `access/vault/*` 的成员建实体并登记。运行中的环境：在同一次 break-glass 里 apply Layer 0 并登记，因为 vault-operator 自己登录也要 MFA | 先有鸡还是先有蛋：第一个管理员只能由 root 登记 |
+| 登录 | OIDC 回调后 Vault 先返回 `mfa_requirement`，客户端把验证码提交到 `sys/mfa/validate` 才拿到 token。Vault UI 和 `vault login -method=oidc` 会提示输入；`oidc-login.sh` 从 `.secrets/vault-totp.json` 计算，或用 `VAULT_OTP` 传入（经 stdin 提交，不进命令行参数） | |
+
+**实测结果**（2026-12-03，全新环境，break-glass 下）
+
+1. 实体在 MFA 之前就建好了：删掉 carol 的实体后让她登录，停在 MFA 这一步时实体和别名已经重新出现。所以没登记的人第一次尝试也会留下实体，这正好用来登记新人。
+2. 实体没有种子时登录失败：`MFA secret ... not present in entity`。没登记的人进不来。
+3. 对已有种子的实体再 `admin-generate`：不覆盖，返回 `warnings: ["Entity already has a secret for MFA method"]`，没有新种子。
+4. 同一个验证码只能用一次：第二次使用被拒，报错只是 `failed to validate TOTP passcode`，没说明是重用。对照组：上一个周期的码第一次使用时被接受（`skew = 1` 生效），所以第二次被拒确实是因为重用。
+5. `max_validation_attempts` 是限速，不是锁定。对同一个 MFA 请求几秒内连错 5 次，第 6 次起连正确的码也被拒（`maximum TOTP validation attempts 6 exceeded the allowed attempts 5. Please try again in 30s`），100 秒后正确的码照样通过；成功一次计数清零。每次都重新登录时，尝试之间隔着 GitLab 的 30 秒窗口，计数攒不起来：连错 5 次后正确的码直接通过。同一个 `mfa_request_id` 可以反复提交，失败不会作废它。所以输错不会把人锁住，也不需要 `REENROLL` 解锁。
+
+**局限**
+
+- 核心人员能绕过：vault-operator 能重置任何人的种子再自己登记，加上偷到的 GitLab 会话，就能以这个人的身份登录。这在本设计的前提之内（核心人员没被攻破），靠审计对 `admin-generate`、`admin-destroy` 告警发现；本人发现自己的验证码失效也会报告。社区版没有自助登记，种子总要经操作者转交，生产上应当面或经可信渠道交付，操作者不保存。
+- 限速挡不住长时间猜码。每 30 秒约 5 次，`skew = 1` 时同时有 3 个有效码，每次猜中的概率约 3/10⁶：偷到的 GitLab 会话 8 小时内约 4800 次，命中概率约 1.4%；拿到某人全部 GitLab 凭据（密码和 2FA 种子）的人可以一直猜，平均约三周命中一次。所以审计必须对 MFA 失败告警（同一实体短时间内大量 `failed to validate TOTP passcode`），告警后立即 `make gitlab-lockout`。改 `skew = 0` 能把概率降到三分之一，代价是手机时钟稍有偏差就登录失败。
+- 只保护人员登录，不保护写路径：apply 能写 Kubernetes 角色，Runner 又在同一个集群，恶意作业可以走 Kubernetes 登录。写路径只能靠签名 apply。
+- 演示里 Vault 的种子和 GitLab 的 TOTP 种子都放在 `.secrets/`，两个因素在同一台机器上，演示能证明机制，证明不了两个因素真正分开。生产上本人用自己的认证器扫码，操作者不保存种子。
+- 代价：人员登录要输两次验证码（GitLab 一次，Vault 一次）。生产上可以改用推送类的 MFA，或者人员改走企业 IdP 后由 IdP 统一做 MFA。
+
+**验证**（`make verify`「Vault Login MFA」一节）：强制规则只列 OIDC 的 accessor；bob 只过了 GitLab 时 Vault 返回 MFA 要求、拿不到 token；Vault 验证码错误被拒，随后正确登录（成功一次清零限速计数）；alice 对 `admin-generate` 有 update，对 `identity/entity`、`identity/entity-alias` 和强制规则只有 read/list；`vault-config-apply` 策略里没有 `identity/mfa`、`identity/*`、`sys/auth`。流水线和 demo-app 的登录由已有检查覆盖。
 
 **Vault 对 GitLab 的依赖：可以断开**
 
@@ -678,7 +697,7 @@ access/jenkins/
 | 会断什么 | 准备 | 状态 |
 | --- | --- | --- |
 | 组名字符串：Vault 群组别名、Argo CD 的 `policy.csv`、Jenkins 授权表都按字符串匹配；新 IdP 的写法可能不同，例如 Keycloak 开启完整路径时发 `/access/vault/admins` | `access/<工具>/<角色>` 是命名约定；切换时让新 IdP 发出相同的字符串，做不到就在映射层统一改一次 | 约定已定 |
-| 用户 ID：Vault 按 GitLab 的 `sub` 建实体，新 IdP 的 `sub` 不同，每个人会变成新实体，实体上的 Login MFA 登记、禁用状态、审计历史都会断 | Terraform 按人员清单预建实体，先挂 GitLab 别名，切换时给同一实体再挂新 IdP 的别名（每个挂载点一个） | 随 Vault Login MFA 实施 |
+| 用户 ID：Vault 按 GitLab 的 `sub` 建实体，新 IdP 的 `sub` 不同，每个人会变成新实体，实体上的 Login MFA 登记、禁用状态、审计历史都会断 | 实体由 Vault 在每人首次登录时按 GitLab `sub` 建好（引导时由 root 预建），MFA 种子挂在实体上；切换时给同一实体再挂新 IdP 的别名（每个挂载点一个）。挂别名是改身份绑定，vault-operator 没有这个权限，只能在 break-glass 下做或写进 Layer 0 | 实体与 MFA 已实施；挂新别名在切换时做 |
 | 人员清单 | 清单是数据（`bootstrap/gitlab` 的 `users` 变量），GitLab 只是读它的一方，以后换成 IdP 的 Terraform provider 读同一份 | 已具备 |
 | claim | 只用标准 claim：`sub`、`groups`、`preferred_username`、`email`、`name`，不用 `groups_direct`、`https://gitlab.org/claims/groups/*` | 已具备 |
 | 登录入口 | Argo CD 经 Dex，换 connector 即可；Jenkins 同一时间只能有一个安全域，切换时保留本地应急管理员 | 设计 |
@@ -745,7 +764,7 @@ access/jenkins/
 
 ## 验证方案
 
-2026-12-02 在本机（OrbStack，arm64）上全部通过。只有 MySQL 时：`make verify` 36/36（连续 3 次），`make verify-rotation` 另加 3 项轮换检查。接入 Redis、Couchbase、ClickHouse、Kafka 后：`make verify` 78/78；`make verify-rotation` 共 83 项全部通过，新增的 2 项验证 Kafka 证书在旧证书过期前已续签，且旧证书过期后消息仍能写入。2026-12-03 开启 GitLab 两步验证与 Admin Mode 后，make verify 增至 84 项并全部通过。首次运行有 4 项失败，都与本改动无关：数据存储检查只采样 6 次请求，碰巧全落在同一个 Pod；Vault 容器日志已轮转，最近又没有流水线登录，审计中找不到 pipeline_id。触发一次 main 流水线后重跑，全部通过。`make demo-mr` 跑完了整个 MR 流程，扩展组件的 Layer 1 变更也经 MR !3–!5 合入。`make lint` 和 `make scan` 均无告警。2026-12-03 在分支 `feat/gitlab-hardening` 上把运行中的环境迁移到统一授权组树（见「迁移步骤」）后，`make verify` 增至 108 项并全部通过，新增 24 项覆盖授权组树、实例设置、凭据盘点、Runner 隔离、CI 角色的来源地址和一键封禁；加上离职检查后为 113 项，全部通过；`make demo-mr` 跑通（MR !8），这次迁移本身经 MR !6、!7 合入；`make lint` 新增 conftest 单元测试（18 项），全部通过。OIDC 登录由脚本模拟浏览器完成（登录 GitLab：密码 + TOTP 验证码 → 授权 → 回调 Vault）。
+2026-12-02 在本机（OrbStack，arm64）上全部通过。只有 MySQL 时：`make verify` 36/36（连续 3 次），`make verify-rotation` 另加 3 项轮换检查。接入 Redis、Couchbase、ClickHouse、Kafka 后：`make verify` 78/78；`make verify-rotation` 共 83 项全部通过，新增的 2 项验证 Kafka 证书在旧证书过期前已续签，且旧证书过期后消息仍能写入。2026-12-03 开启 GitLab 两步验证与 Admin Mode 后，make verify 增至 84 项并全部通过。首次运行有 4 项失败，都与本改动无关：数据存储检查只采样 6 次请求，碰巧全落在同一个 Pod；Vault 容器日志已轮转，最近又没有流水线登录，审计中找不到 pipeline_id。触发一次 main 流水线后重跑，全部通过。`make demo-mr` 跑完了整个 MR 流程，扩展组件的 Layer 1 变更也经 MR !3–!5 合入。`make lint` 和 `make scan` 均无告警。2026-12-03 在分支 `feat/gitlab-hardening` 上把运行中的环境迁移到统一授权组树（见「迁移步骤」）后，`make verify` 增至 108 项并全部通过，新增 24 项覆盖授权组树、实例设置、凭据盘点、Runner 隔离、CI 角色的来源地址和一键封禁；加上离职检查后为 113 项，全部通过；`make demo-mr` 跑通（MR !8），这次迁移本身经 MR !6、!7 合入；`make lint` 新增 conftest 单元测试（18 项），全部通过。随后从零重建（`make clean && make up`）发现 2 处只在全新环境出现的问题（见「实施中的关键调整」最后两行），修复后 113 项全部通过；`verify` 也改成能在全新环境上跑：没有 MR 时跳过 MR 流水线检查，demo-app 一直采样到两个 Pod 都应答过，上面提到的“6 次采样碰巧全落在同一个 Pod”不会再出现。开启 Vault Login MFA 后增至 120 项：运行中的环境在一次 break-glass 里 apply Layer 0 并登记，vault-operator 策略经 MR 合入，再以 vault-admin 身份走通新人入职（先被拒并提示本人登录一次 → 本人登录停在 MFA → 登记 → 登录成功 → 重复登记跳过 → `REENROLL=1` 重置）；再从零重建一次，引导时由 root 预建 3 个实体并登记，之后的 OIDC 登录落在预建实体上，`make demo-mr` 跑通，`make verify` 120 项全部通过。conftest 单元测试 20 项。OIDC 登录由脚本模拟浏览器完成（登录 GitLab：密码 + TOTP 验证码 → 授权 → 回调 Vault）。
 
 | 领域 | 自动检查的内容 |
 | --- | --- |

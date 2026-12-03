@@ -29,15 +29,14 @@ else
   vault_token="$("$ROOT_DIR/scripts/oidc-login.sh" "$operator")"
   trap 'vault_api POST auth/token/revoke-self >/dev/null 2>&1 || true' EXIT
 fi
-vault_api() { # vault_api METHOD PATH [JSON]: the token goes through a file descriptor
-  curl -fsS -X "$1" -H @<(printf 'X-Vault-Token: %s\n' "$vault_token") ${3:+--data "$3"} "$VAULT_URL/v1/$2"
-}
+vault_api() { vault_api_as "$vault_token" "$1" "$2" ${3:+--data "$3"}; } # vault_api METHOD PATH [JSON]
+vault_list() { vault_list_as "$vault_token" "$1"; } # {} when there is nothing to list
 
 # The Vault entity of a GitLab user: its OIDC alias is named after the user's
 # GitLab ID (user_claim = sub). Someone who never signed in to Vault has none.
 oidc_accessor="$(vault_api GET sys/auth | jq -r '.data["oidc/"].accessor')"
-entity_id="$(vault_api LIST identity/entity-alias/id | jq -r --arg a "$oidc_accessor" --arg n "$uid" \
-  '.data.key_info | to_entries[] | select(.value.mount_accessor == $a and .value.name == $n) | .value.canonical_id' | head -1)"
+entity_id="$(vault_list identity/entity-alias/id | jq -r --arg a "$oidc_accessor" --arg n "$uid" \
+  '(.data.key_info // {}) | to_entries[] | select(.value.mount_accessor == $a and .value.name == $n) | .value.canonical_id' | head -1)"
 
 if [ "$action" = unlock ]; then
   log "Letting $user back in"
@@ -71,7 +70,7 @@ else
 
   # 3. Revoke its tokens: their leases (database users, certificates) go with them.
   revoked=0
-  for accessor in $(vault_api LIST auth/token/accessors | jq -r '.data.keys[]'); do
+  for accessor in $(vault_list auth/token/accessors | jq -r '.data.keys // [] | .[]'); do
     owner="$(vault_api POST auth/token/lookup-accessor "{\"accessor\": \"$accessor\"}" 2>/dev/null |
       jq -r '.data.entity_id // empty')" || continue
     [ "$owner" = "$entity_id" ] || continue

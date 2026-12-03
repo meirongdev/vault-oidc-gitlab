@@ -12,7 +12,7 @@ VAULT_ADDR := http://vault.127.0.0.1.nip.io:8200
         vault vault-bootstrap kafka app preload \
         verify verify-rotation demo-mr mr-sync lint scan \
         unseal break-glass break-glass-end vault-layer0 login otp db-users status info \
-        gitlab-creds gitlab-lockout gitlab-unlock offboard-check
+        gitlab-creds gitlab-lockout gitlab-unlock offboard-check vault-mfa-enroll vault-otp
 
 help: ## Show this help
 	@awk 'BEGIN {FS = ":.*## "} /^[a-z0-9-]+:.*## / {printf "  \033[36m%-18s\033[0m %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -97,6 +97,12 @@ login: ## Vault token for a GitLab user via OIDC: eval "$(make -s login AS=bob)"
 otp: ## Current GitLab 2FA code for a browser sign-in: make otp AS=bob (or root)
 	@test -n "$(AS)" || { echo "usage: make otp AS=root|alice|bob|carol|eve" >&2; exit 1; }
 	@source $(S)/lib.sh && totp_secret "$(AS)" | totp
+vault-otp: ## Current Vault Login MFA code: make vault-otp AS=bob
+	@test -n "$(AS)" || { echo "usage: make vault-otp AS=alice|bob|carol" >&2; exit 1; }
+	@source $(S)/lib.sh && vault_totp_secret "$(AS)" | totp
+vault-mfa-enroll: ## Vault Login MFA seed for AS=<user> (vault admin, or VAULT_TOKEN); REENROLL=1 replaces a lost one
+	@test -n "$(AS)" || { echo "usage: make vault-mfa-enroll AS=<user> [REENROLL=1]" >&2; exit 1; }
+	REENROLL="$(REENROLL)" $(S)/vault-mfa-enroll.sh $(AS)
 db-users: ## MySQL accounts right now (Vault-generated ones start with v-)
 	@kubectl --context $(KCTX) -n mysql exec mysql-0 -- sh -c \
 	  'mysql --protocol=socket -uroot -p"$$MYSQL_ROOT_PASSWORD" -t -e "SELECT user, host, max_user_connections FROM mysql.user WHERE user NOT LIKE \"mysql.%\" ORDER BY user" 2>/dev/null'
@@ -113,3 +119,4 @@ info: ## URLs and where the demo credentials live
 	@echo "          break-glass only: .secrets/couchbase-admin-password, ClickHouse default@localhost"
 	@echo "          passwords: jq . .secrets/gitlab-users.json"
 	@echo "          GitLab requires 2FA: make otp AS=<user> prints the current code"
+	@echo "          Vault asks for its own code after GitLab (Login MFA): make vault-otp AS=<user>"

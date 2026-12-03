@@ -101,6 +101,20 @@ path "auth/token/lookup-accessor" {
 path "auth/token/revoke-accessor" {
   capabilities = ["update"]
 }
+# Vault Login MFA (make vault-mfa-enroll): give someone a new TOTP seed, or
+# destroy a lost one first. This can only replace a second factor, and it is
+# audited; whoever holds it is trusted with every person's second factor.
+# No identity/entity or identity/entity-alias writes: the entity of someone who
+# never signed in is created by Vault itself at their first sign-in attempt
+# (it stops at the MFA step), from the OIDC sub GitLab signed. An operator who
+# could create aliases could bind a newcomer's GitLab ID to their own entity
+# and receive the newcomer's groups (design doc, "Vault Login MFA").
+path "identity/mfa/method/totp/admin-generate" {
+  capabilities = ["update"]
+}
+path "identity/mfa/method/totp/admin-destroy" {
+  capabilities = ["update"]
+}
 
 # ---- health and backups
 path "sys/health" {

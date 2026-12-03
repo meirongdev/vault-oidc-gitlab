@@ -5,10 +5,12 @@
 # and `make login`.
 # GitLab enforces two-factor authentication: the one-time code is computed from
 # the user's TOTP secret in .secrets/gitlab-totp.json, or taken from GITLAB_OTP.
+# Vault then asks for its own second factor (Login MFA on auth/oidc): computed
+# from .secrets/vault-totp.json, or taken from VAULT_OTP ("-" answers nothing).
 #
 #   scripts/oidc-login.sh bob
 #   VAULT_TOKEN=$(scripts/oidc-login.sh bob) vault token lookup
-#   GITLAB_OTP=123456 scripts/oidc-login.sh bob   # code from your own authenticator
+#   GITLAB_OTP=123456 VAULT_OTP=654321 scripts/oidc-login.sh bob   # codes from your own authenticators
 source "$(dirname "$0")/lib.sh"
 require curl jq python3
 
@@ -81,5 +83,23 @@ query="${location#*\?}"
 # 4. Hand code + state to Vault, as the CLI's local listener would.
 resp="$(curl -sS "$VAULT_URL/v1/auth/oidc/oidc/callback?${query}&client_nonce=${nonce}")"
 token="$(jq -r '.auth.client_token // empty' <<<"$resp")"
+
+# 5. Vault Login MFA: Vault holds the token back until its own TOTP code (a seed
+#    GitLab never saw) is submitted to sys/mfa/validate. The code goes in on stdin.
+mfa_request="$(jq -r '.auth.mfa_requirement.mfa_request_id // empty' <<<"$resp")"
+if [ -z "$token" ] && [ -n "$mfa_request" ]; then
+  method="$(jq -r '[.auth.mfa_requirement.mfa_constraints[].any[] | select(.type == "totp") | .id][0] // empty' <<<"$resp")"
+  [ -n "$method" ] || die "Vault asks for an MFA method this script cannot answer: $(jq -c .auth.mfa_requirement <<<"$resp")"
+  case "${VAULT_OTP:-}" in
+    -) die "Vault requires its own second factor (Login MFA) for $user; none given" ;;
+    "") vcode="$(vault_totp_secret "$user" | totp)" ;;
+    *) vcode="$VAULT_OTP" ;;
+  esac
+  resp="$(printf '%s\n' "$vcode" | jq -Rn --arg r "$mfa_request" --arg m "$method" \
+    '{mfa_request_id: $r, mfa_payload: {($m): [input]}}' |
+    curl -sS -X POST --data @- "$VAULT_URL/v1/sys/mfa/validate")"
+  token="$(jq -r '.auth.client_token // empty' <<<"$resp")"
+  [ -n "$token" ] || die "Vault rejected the MFA code for $user: $(jq -c '.errors // .' <<<"$resp")"
+fi
 [ -n "$token" ] || die "Vault rejected the login for $user: $(jq -c '.errors // .' <<<"$resp")"
 printf '%s\n' "$token"
