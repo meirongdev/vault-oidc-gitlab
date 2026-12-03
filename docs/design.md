@@ -320,7 +320,7 @@ demo-app 是一个 Go 写的留言板，不认识 Vault：它只读 Vault Agent 
 7. **vault-bootstrap**：用初始 root token 先 apply Layer 0（`bootstrap/vault`：各数据存储连接并 rotate-root、按 sha256 注册 ClickHouse 插件、Kafka CA 与 broker 身份），随即删除各存储的引导密码 Secret 和本地副本；部署 Kafka，写入种子 KV，再 apply Layer 1（`vault-config`，state 写入 GitLab 托管 state，宿主机经 port-forward 连 Kafka）；然后把 `vault-config/` 推到 GitLab、打开 `main` 分支保护，**最后吊销 root token**。第一条 main 流水线的 plan 应为 “No changes”。
 8. **app**：构建镜像、Trivy 扫描并生成 SBOM、`kind load`、部署。
 
-其他目标：`make verify` / `make verify-rotation`（端到端验证）、`make demo-mr`（自动走一遍 MR 变更流程）、`make mr-sync TITLE=… FILES=…`（把本地改过的 Layer 1 文件经 MR 同步到 GitLab）、`make lint` / `make scan`（左移检查）、`make unseal`（Vault Pod 重启后）、`make break-glass` → `make vault-layer0` → `make break-glass-end`（修改 Layer 0）、`make login AS=bob`、`make otp AS=bob`（GitLab 两步验证码）、`make gitlab-creds [REVOKE=1]`（GitLab 凭据盘点）、`make gitlab-lockout AS=bob` / `make gitlab-unlock AS=bob`（一键封禁与恢复）、`make db-users`、`make preload`（节点内拉镜像慢时）、`make redis` / `couchbase` / `clickhouse` / `kafka` / `plugins`（单独重新部署某个组件）、`make down` / `make clean`。
+其他目标：`make verify` / `make verify-rotation`（端到端验证）、`make demo-mr`（自动走一遍 MR 变更流程）、`make mr-sync TITLE=… FILES=…`（把本地改过的 Layer 1 文件经 MR 同步到 GitLab）、`make lint` / `make scan`（左移检查）、`make unseal`（Vault Pod 重启后）、`make break-glass` → `make vault-layer0` → `make break-glass-end`（修改 Layer 0）、`make login AS=bob`、`make otp AS=bob`（GitLab 两步验证码）、`make gitlab-creds [REVOKE=1]`（GitLab 凭据盘点）、`make gitlab-lockout AS=bob` / `make gitlab-unlock AS=bob`（一键封禁与恢复）、`make offboard-check AS=bob`（离职前依赖检查）、`make db-users`、`make preload`（节点内拉镜像慢时）、`make redis` / `couchbase` / `clickhouse` / `kafka` / `plugins`（单独重新部署某个组件）、`make down` / `make clean`。
 
 ## 团队协作日常流程
 
@@ -452,6 +452,7 @@ GitLab 在 Vault 的可信计算基里：谁能让 GitLab 替他签发 ID token 
 | 检测 | PAT 的 `last_used_ips` 和 GitLab `api_json.log` 的 `remote_ip` 送 SIEM，vault-admins 的 token 在公司网段外使用就告警 | 泄漏的 PAT | 10 | 上生产时 |
 | 检测 | `make verify` 列出 Vault 里全部策略、各挂载点的角色、identity 群组和 auth 挂载点，与代码对比 | 攻击者留下的后门：Terraform 只看得到自己管理的资源，新建的不会出现在 plan 里 | 10 | 待实施 |
 | 响应 | 一键封禁 `make gitlab-lockout AS=<user>`：封禁 GitLab 用户（PAT、SSH key、会话一起失效），禁用其 Vault 实体并吊销它名下的 token（租约随之撤销），列出最近的操作；`make gitlab-unlock` 恢复 | 已知泄漏后的处置时间 | 6 | 已实施 |
+| 响应 | 离职前依赖检查 `make offboard-check AS=<user>`：从 CI 网段用过的个人 PAT、此人拥有的计划流水线和触发令牌、个人项目、只剩此人的管理组和授权组（见「GitLab 权限分级」） | 封禁后流水线中断，或者为了保住流水线迟迟不封禁 | 6 | 已实施（GitLab 侧；Jenkins 侧只有设计） |
 | 响应 | `make gitlab-disconnect` / `make gitlab-reconnect`：删除信任 GitLab 的角色、吊销 token；接回前轮换签名密钥（见下文） | GitLab 被攻破后 Vault 继续信任它 | 2 | 待实施 |
 | 响应 | break-glass 解码时一次性密码不再进命令行参数（原来是 `-otp=…`） | 本机其他用户从 `ps` 看到一次性密码，配合 encoded token 解出 root | 6 | 已实施 |
 | 下游 | Argo CD 的非核心角色只给 `get`、`sync`，不给 `override`、`exec`、`delete`（Argo CD 仓库） | 偷到 GitLab 会话的人经 Argo CD 绕过 Git 部署或进容器 | 2 | 待实施 |
@@ -579,6 +580,36 @@ GitLab 清理干净后接回：
 
 第 3 步需要 vault-operator 能列出 token accessor、按 accessor 查询和吊销（`auth/token/accessors` 要 sudo）。这是事故响应权限：能让别人的 token 失效，但拿不到 token 本身，也得不到新的权限。改动走 vault-config 的 MR。
 
+**离职：流水线不受影响**
+
+有人离职或被封禁时，GitLab CI 和 Jenkins 的流水线要照常运行。前提是流水线只用机器身份：
+
+| 环节 | 用的身份 | 离职时 |
+| --- | --- | --- |
+| GitLab CI → Vault | CI JWT；角色绑定 `project_path`、`ref`、`ref_protected`，不绑定人 | 不受影响；换一个 Maintainer 合并、触发 apply |
+| Jenkins → GitLab | 组访问令牌（机器人用户） | 不受影响 |
+| Jenkins → Vault | 文件夹的 Kubernetes SA，或 Jenkins 给每次构建签的 ID token（`sub` 是作业 URL） | 不受影响 |
+| 作业定义 | JCasC / Job DSL，在仓库里 | 不受影响 |
+
+会让流水线跟着人一起失效的依赖：
+
+| 依赖 | 离职时会怎样 | 规则 | `make offboard-check` 的判定 |
+| --- | --- | --- | --- |
+| 流水线或 Jenkins 用了个人 PAT | 账号一封禁就失效 | 只用组或项目访问令牌、deploy token、deploy key | 从 CI 网段用过的个人 PAT（`last_used_ips`）：阻断 |
+| 此人拥有的计划流水线 | 计划流水线以所有者身份运行，所有者被封禁后跑不起来 | 交给留下的维护者，或改由服务账号拥有 | 活动的：阻断；停用的：警告 |
+| 此人拥有的触发令牌 | 同上 | 凭据盘点已禁止 | 阻断 |
+| 个人命名空间里的项目（代码、共享库、CI 模板） | 封禁时还在；删除账号时一并删除 | 只从组项目构建和引用 | 警告 |
+| 某个项目或组只剩此人一个 Owner / Maintainer，或某个授权组只剩此人 | 流水线照跑，但没人能合并、apply 或改配置 | 每个管理组、每个授权组至少两人 | 警告 |
+| Jenkins：Authorize Project 以此人身份运行；此人的 Jenkins API token 被 webhook 或脚本使用 | 构建失败。GitLab 封禁后这个 API token 是否还能用，取决于 `oic-auth` 插件的配置，待实测 | 每个文件夹一个服务身份；webhook 用 secret token；离职时删除此人的 Jenkins API token | 本仓库没有部署 Jenkins，只列为人工检查项 |
+| 有人把自己的 Vault token 放进了流水线 | 封禁时被吊销 | 禁止；Vault 审计日志能查到来自 CI 网段的人员 token | — |
+
+离职流程：
+
+1. 计划内离职：`make offboard-check AS=<user>`；有阻断项就先迁移（换成机器人凭据、转交计划流水线），直到没有阻断项 → 移出授权组和项目成员 → 封禁账号（不删除：个人项目和审计记录保留）→ 观察一个完整的构建周期 → 迁走个人项目后再删除账号。
+2. 凭据泄漏：先 `make gitlab-lockout AS=<user>` 止损，不等检查；再跑 `offboard-check` 找出要修的流水线。
+
+`last_used_ips` 只是证据，不是全集：GitLab 只保留最近的几个地址，很久才跑一次的作业（比如每月发布）可能已经查不到。所以先靠规则（流水线只用机器人凭据），检查只是兜底。CI 网段在演示中是 Pod 网段去掉 `10.244.0.1`（宿主机的请求在 GitLab 看来也来自这个地址，2026-12-03 实测：宿主机调用记为 `10.244.0.1`，Runner 命名空间的 Pod 记为自己的 Pod 地址）；生产上是 Runner、Jenkins controller 和 agent 的网段。
+
 **下游工具**：GitLab 是 Vault、Argo CD、Jenkins 的登录入口，丢一个 GitLab 会话等于丢了这个人在三个工具里的权限。"非核心只做可撤销的事"要延伸到下游：
 
 - Vault：Login MFA（种子不在 GitLab，见「威胁模型与安全加固」）是让 GitLab 凭据丢失不扩散到 Vault 的关键。app-team 写 KV 可以撤销（KV v2 有版本），读走的秘密撤销不了。
@@ -629,6 +660,8 @@ access/jenkins/
 ├── admins                               → Overall/Administer（≈ 全部 Jenkins 凭据 + 签名私钥，人数最少，按核心人员保护）
 └── folders/<文件夹>/{maintainers,users}  → 该文件夹的 Read/Build，没有 Replay、Configure
 ```
+
+**离职**：要求和检查见「GitLab 权限分级」的"离职：流水线不受影响"。Jenkins 侧补三条：凭据只用机器人令牌；Authorize Project 每个文件夹一个服务身份，不以人的身份运行；离职时删除此人的 Jenkins API token。
 
 供应链：Jenkins 只做 CI（构建、测试、推镜像并签名），部署交给 Argo CD，部署端验签。这样 Jenkins 不持有集群凭据，被攻破也不能直接上线。
 
@@ -710,7 +743,7 @@ access/jenkins/
 
 ## 验证方案
 
-2026-12-02 在本机（OrbStack，arm64）上全部通过。只有 MySQL 时：`make verify` 36/36（连续 3 次），`make verify-rotation` 另加 3 项轮换检查。接入 Redis、Couchbase、ClickHouse、Kafka 后：`make verify` 78/78；`make verify-rotation` 共 83 项全部通过，新增的 2 项验证 Kafka 证书在旧证书过期前已续签，且旧证书过期后消息仍能写入。2026-12-03 开启 GitLab 两步验证与 Admin Mode 后，make verify 增至 84 项并全部通过。首次运行有 4 项失败，都与本改动无关：数据存储检查只采样 6 次请求，碰巧全落在同一个 Pod；Vault 容器日志已轮转，最近又没有流水线登录，审计中找不到 pipeline_id。触发一次 main 流水线后重跑，全部通过。`make demo-mr` 跑完了整个 MR 流程，扩展组件的 Layer 1 变更也经 MR !3–!5 合入。`make lint` 和 `make scan` 均无告警。2026-12-03 在分支 `feat/gitlab-hardening` 上把运行中的环境迁移到统一授权组树（见「迁移步骤」）后，`make verify` 增至 108 项并全部通过，新增 24 项覆盖授权组树、实例设置、凭据盘点、Runner 隔离、CI 角色的来源地址和一键封禁；`make demo-mr` 跑通（MR !8），这次迁移本身经 MR !6、!7 合入；`make lint` 新增 conftest 单元测试（18 项），全部通过。OIDC 登录由脚本模拟浏览器完成（登录 GitLab：密码 + TOTP 验证码 → 授权 → 回调 Vault）。
+2026-12-02 在本机（OrbStack，arm64）上全部通过。只有 MySQL 时：`make verify` 36/36（连续 3 次），`make verify-rotation` 另加 3 项轮换检查。接入 Redis、Couchbase、ClickHouse、Kafka 后：`make verify` 78/78；`make verify-rotation` 共 83 项全部通过，新增的 2 项验证 Kafka 证书在旧证书过期前已续签，且旧证书过期后消息仍能写入。2026-12-03 开启 GitLab 两步验证与 Admin Mode 后，make verify 增至 84 项并全部通过。首次运行有 4 项失败，都与本改动无关：数据存储检查只采样 6 次请求，碰巧全落在同一个 Pod；Vault 容器日志已轮转，最近又没有流水线登录，审计中找不到 pipeline_id。触发一次 main 流水线后重跑，全部通过。`make demo-mr` 跑完了整个 MR 流程，扩展组件的 Layer 1 变更也经 MR !3–!5 合入。`make lint` 和 `make scan` 均无告警。2026-12-03 在分支 `feat/gitlab-hardening` 上把运行中的环境迁移到统一授权组树（见「迁移步骤」）后，`make verify` 增至 108 项并全部通过，新增 24 项覆盖授权组树、实例设置、凭据盘点、Runner 隔离、CI 角色的来源地址和一键封禁；加上离职检查后为 113 项，全部通过；`make demo-mr` 跑通（MR !8），这次迁移本身经 MR !6、!7 合入；`make lint` 新增 conftest 单元测试（18 项），全部通过。OIDC 登录由脚本模拟浏览器完成（登录 GitLab：密码 + TOTP 验证码 → 授权 → 回调 Vault）。
 
 | 领域 | 自动检查的内容 |
 | --- | --- |
@@ -719,6 +752,7 @@ access/jenkins/
 | 身份 | alice → `vault-operator`，bob → `app-developer`，carol → `dba`（分别来自 `access/vault/admins`、`app-team`、`dba`）；eve（只在代码协作组 `acme/developers`）和 root 通过 GitLab 两步验证后仍被 Vault 拒绝：`claim "groups" does not match`；OIDC 角色的 `bound_claims` 是 `["access/vault/*"]` |
 | GitLab 授权与实例设置 | 普通用户不能建顶级组；Public 受限；会话 8 小时且从登录起算；feed token 关闭；`access` 的 Owner 只有被封禁的 `access-owner`，`access/vault` 没有直接成员；叶子组成员都是 Guest，alice 的 `api` PAT 往 `access/vault/admins` 加人返回 403；vault-config 的项目成员是 alice Maintainer、bob 和 carol Developer；`gitlab-creds.sh` 盘点没有违规项 |
 | 流水线隔离 | `kind-protected` Runner 是 `ref_protected` 且不接无 tag 的作业；最近一条 main 流水线的作业全部跑在它上面，最近一条 MR 流水线的作业一个都没有；main 的 `policy` 作业成功；从宿主机用 CI 角色登录返回 `permission denied`，同样的请求从 Pod 发出则进入 JWT 校验（对照） |
+| 离职检查 | eve 没有依赖（退出码 0）；eve 的 PAT 从 Runner 命名空间的 Pod 调用一次 API 后，成为阻断项（退出码 2）；alice 拥有一个活动的计划流水线时是阻断项，并被标出是 `acme/vault-config` 唯一的 Maintainer |
 | 应急封禁 | `gitlab-lockout.sh lock bob` 后：GitLab 状态为 blocked，bob 已有的 Vault token 立即返回 403，按实体吊销了他的 token，经 GitLab 拿不到新的 Vault token；`unlock` 后 bob 重新登录，仍是 `app-developer` |
 | 最小权限 | alice 写 policy、读 KV、删 audit、给自己的实体加策略均返回 403；bob 取 `app-rw` / `dba-admin` 返回 403；carol 读 KV、取 `app-rw` 返回 403 |
 | 人员 DB 凭据 | bob 的 `readonly` 账号能 SELECT，INSERT 被拒；吊销 lease 后账号立即从 `mysql.user` 消失；carol 的 `dba-admin` lease 为 1800s |

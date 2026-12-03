@@ -12,7 +12,7 @@ VAULT_ADDR := http://vault.127.0.0.1.nip.io:8200
         vault vault-bootstrap kafka app preload \
         verify verify-rotation demo-mr mr-sync lint scan \
         unseal break-glass break-glass-end vault-layer0 login otp db-users status info \
-        gitlab-creds gitlab-lockout gitlab-unlock
+        gitlab-creds gitlab-lockout gitlab-unlock offboard-check
 
 help: ## Show this help
 	@awk 'BEGIN {FS = ":.*## "} /^[a-z0-9-]+:.*## / {printf "  \033[36m%-18s\033[0m %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -88,6 +88,9 @@ gitlab-lockout: ## Lost GitLab credentials: block AS=<user> in GitLab, disable +
 gitlab-unlock: ## Undo gitlab-lockout for AS=<user>
 	@test -n "$(AS)" || { echo "usage: make gitlab-unlock AS=<user>" >&2; exit 1; }
 	$(S)/gitlab-lockout.sh unlock "$(AS)"
+offboard-check: ## Before AS=<user> leaves: pipelines that would break (PATs used from CI, schedules), who is left in charge
+	@test -n "$(AS)" || { echo "usage: make offboard-check AS=<user>" >&2; exit 1; }
+	$(S)/offboard-check.sh "$(AS)"
 login: ## Vault token for a GitLab user via OIDC: eval "$(make -s login AS=bob)"
 	@test -n "$(AS)" || { echo "usage: make login AS=alice|bob|carol" >&2; exit 1; }
 	@echo "export VAULT_ADDR=$(VAULT_ADDR) VAULT_TOKEN=$$($(S)/oidc-login.sh $(AS))"

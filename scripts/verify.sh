@@ -357,6 +357,34 @@ bob_again="$("$ROOT_DIR/scripts/oidc-login.sh" bob 2>/dev/null || true)"
 check "unlock: bob signs in again with app-developer" is "$(policies "$bob_again" 2>/dev/null)" app-developer
 curl -s -o /dev/null -X POST -H "X-Vault-Token: $bob_again" "$VAULT_URL/v1/auth/token/revoke-self"
 
+log "Offboarding: no pipeline may depend on a person"
+check "offboard-check: nothing depends on eve" "$ROOT_DIR/scripts/offboard-check.sh" eve
+tomorrow="$(date -v+1d +%F 2>/dev/null || date -d tomorrow +%F)"
+offboard() { "$ROOT_DIR/scripts/offboard-check.sh" "$1" 2>&1 || echo "exit $?"; }
+# eve's PAT used from a runner pod, the way a pipeline would use it (token on stdin).
+eve_pat="$(gl_api POST "/users/$eve_id/personal_access_tokens" --data-urlencode "name=verify-ci-use" \
+  --data "scopes[]=read_user" --data "expires_at=$tomorrow")"
+jq -r .token <<<"$eve_pat" | k -n gitlab-runner run "pat-use-$RANDOM" -i --rm --restart=Never --quiet \
+  --image=curlimages/curl:8.17.0 --command -- \
+  sh -c "read -r t; curl -s -o /dev/null -H \"PRIVATE-TOKEN: \$t\" $GITLAB_URL/api/v4/user" >/dev/null 2>&1 || true
+out="$(offboard eve)"
+check "offboard-check: eve's PAT used from a runner pod blocks her offboarding" \
+  grep -q "BLOCKER  token .*verify-ci-use .*was used from CI" <<<"$out"
+check "offboard-check: exits 2 on a blocker" grep -qx "exit 2" <<<"$out"
+gl_api DELETE "/personal_access_tokens/$(jq -r .id <<<"$eve_pat")" >/dev/null
+# An active pipeline schedule owned by alice (yearly, never due during the test).
+alice_pat="$(gl_api POST "/users/$alice_id/personal_access_tokens" --data-urlencode "name=verify-schedule" \
+  --data "scopes[]=api" --data "expires_at=$tomorrow")"
+schedule="$(gl_api_as "$(jq -r .token <<<"$alice_pat")" POST "/projects/$project_id/pipeline_schedules" \
+  --data-urlencode "description=verify-offboard" --data ref=main --data-urlencode "cron=0 4 1 1 *" --data active=true)"
+out="$(offboard alice)"
+check "offboard-check: an active schedule owned by alice blocks her offboarding" \
+  grep -q "BLOCKER  schedule .*verify-offboard" <<<"$out"
+check "offboard-check: alice is flagged as the only Maintainer of acme/vault-config" \
+  grep -q "only Maintainer/Owner of acme/vault-config" <<<"$out"
+gl_api DELETE "/projects/$project_id/pipeline_schedules/$(jq -r .id <<<"$schedule")" >/dev/null
+gl_api DELETE "/personal_access_tokens/$(jq -r .id <<<"$alice_pat")" >/dev/null
+
 for u in alice bob carol; do curl -s -o /dev/null -X POST -H "X-Vault-Token: ${TOKEN[$u]}" "$VAULT_URL/v1/auth/token/revoke-self"; done
 echo
 if [ "$FAIL" -eq 0 ]; then ok "All $PASS checks passed"; else die "$FAIL of $((PASS + FAIL)) checks failed"; fi

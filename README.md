@@ -121,6 +121,7 @@ make mr-sync TITLE=... FILES=...   # 把仓库里的 vault-config 文件作为 M
 make gitlab-creds      # 盘点 GitLab 的 PAT、SSH key、机器人/部署/触发令牌；REVOKE=1 吊销违规项
 make gitlab-lockout AS=bob   # GitLab 凭据丢失：封禁账号、禁用 Vault 实体并吊销其 token、列出近 7 天操作
 make gitlab-unlock AS=bob    # 解除封禁
+make offboard-check AS=bob   # 离职前检查：封禁后会断的流水线（CI 网段用过的个人 PAT、计划流水线、触发令牌）和没人管的项目
 make plugins           # 构建 ClickHouse 插件镜像，核对 sha256，扫描并加载进 kind
 make lint              # terraform fmt/validate、conftest 单元测试、kubeconform、shellcheck、gitleaks、trivy config
 make scan              # demo-app 镜像漏洞扫描 + CycloneDX SBOM（reports/）
@@ -145,6 +146,7 @@ make clean             # 删除集群和全部生成的密钥/状态
 - **审计**：审计日志记录了 GitLab 用户名和 CI `pipeline_id`，且不含明文 DB 密码（HMAC）。
 - **GitOps**：`main` 禁止直接推送，并且有成功的 plan 和策略检查；main 的作业只跑在受保护 Runner，MR 的作业从不在它上面跑；从宿主机用 CI 角色登录 Vault 被来源地址拒绝。
 - **应急封禁**：封禁 bob 后他已有的 Vault token 立即失效、拿不到新 token；解封后恢复。
+- **离职检查**：eve 没有依赖；她的 PAT 从 Runner Pod 用过一次后成为阻断项；alice 拥有的活动计划流水线是阻断项，她是 vault-config 唯一的 Maintainer 也会被标出。
 
 ## DevSecOps 实践对照
 

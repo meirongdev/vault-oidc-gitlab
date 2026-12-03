@@ -22,6 +22,12 @@ PLUGINS_IMAGE="vault-plugins:0.1.0"
 GITLAB_GROUP="acme"
 VAULT_CONFIG_PROJECT="${GITLAB_GROUP}/vault-config"
 
+# Where pipelines run, as GitLab and Vault see it: the kind node's pod range
+# minus 10.244.0.1, the address host traffic through NodePorts is SNATed to.
+# Same list as bootstrap/vault var.ci_runner_cidrs. Production: the runners'
+# and the Jenkins controller's and agents' ranges.
+CI_CIDRS="${CI_CIDRS:-10.244.0.2/31 10.244.0.4/30 10.244.0.8/29 10.244.0.16/28 10.244.0.32/27 10.244.0.64/26 10.244.0.128/25}"
+
 mkdir -p "$SECRETS_DIR"
 chmod 700 "$SECRETS_DIR"
 umask 077
