@@ -1,10 +1,11 @@
 # Layer 0 — Vault "trust anchors".
 #
 # Everything here decides WHO can authenticate and WHAT is audited, or holds a
-# root-level credential. CI must not be able to change it (otherwise a merged MR
-# could disable auditing or widen the pipeline's own permissions), so this layer
-# is applied once at bootstrap with the initial root token and afterwards only
-# through `make break-glass` (a quorum of unseal-key holders).
+# root-level credential. The pipeline's token cannot change it directly, so this
+# layer is applied once at bootstrap with the initial root token and afterwards
+# only through `make break-glass` (a quorum of unseal-key holders). This is not
+# a full boundary: the layer-1 apply role can write other policies and bind them
+# to identities, i.e. escalate indirectly (design doc, "威胁模型与安全加固").
 #
 # Day-2 access management (policies, roles, group mappings, TTLs) lives in
 # ../../vault-config and is changed through merge requests + CI.

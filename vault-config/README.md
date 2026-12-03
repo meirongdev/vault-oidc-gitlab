@@ -17,8 +17,11 @@ merge requests**; nobody holds a Vault token that can change this configuration.
 Not in here (layer 0, changed only via break-glass): audit devices, auth method
 configuration (GitLab as IdP), the pipeline's own JWT roles and policies, the data
 store connections and their root credentials, plugin registration (sha256), the
-Kafka CA, the broker identity and the CI Kafka identities. That keeps a merged MR
-from disabling auditing or widening the pipeline's own permissions.
+Kafka CA, the broker identity and the CI Kafka identities. The pipeline's token
+therefore cannot disable auditing or change its own roles and policies directly.
+It can still write other policies and bind them to identities, so a malicious
+merged MR can escalate indirectly: review policy and role changes as if they
+were root changes (see the design doc, "威胁模型与安全加固").
 
 ## Review checklist for data store roles
 

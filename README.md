@@ -8,7 +8,7 @@
 - **更多数据存储**：Redis、Couchbase、ClickHouse 也是每个 Pod 一个动态账号；Kafka 只开 mTLS，客户端证书由 Vault PKI 签发、10 分钟过期，ACL 和 topic 由 Terraform 管理。
 - **示例应用** `demo-app`（Go）：Vault Agent sidecar 把凭证写入 tmpfs，应用感知文件变化后热切换连接池，凭证轮换期间零停机。
 
-设计文档（架构、威胁模型、取舍、生产化差距）：[docs/design.md](docs/design.md)；Redis / Kafka / ClickHouse / Couchbase 动态凭据方案：[docs/proposal-dynamic-creds.md](docs/proposal-dynamic-creds.md)。两者均为 Claude Docs 在线文档的快照（[设计](https://claude.ai/artifact/9b1s8miHJ1RyfnakwcfNrM)、[方案](https://claude.ai/artifact/Pz6TsCr2x6PT4VH19V9RbF)）。
+设计文档（架构、威胁模型与安全加固、取舍、生产化差距）：[docs/design.md](docs/design.md)；Redis / Kafka / ClickHouse / Couchbase 动态凭据方案：[docs/proposal-dynamic-creds.md](docs/proposal-dynamic-creds.md)。两者均为 Claude Docs 在线文档的快照（[设计](https://claude.ai/artifact/9b1s8miHJ1RyfnakwcfNrM)、[方案](https://claude.ai/artifact/Pz6TsCr2x6PT4VH19V9RbF)）。
 
 ```
  浏览器 / vault CLI ──OIDC──▶ Vault ◀──JWT (id_token)── GitLab CI (acme/vault-config)
@@ -105,7 +105,7 @@ ClickHouse 插件的供应链：`plugins/Dockerfile` 从 Go module proxy（经 c
 | Layer 0 `bootstrap/vault` | audit 设备、各 auth 方法配置（GitLab IdP）、CI 自身的 JWT 角色和策略、所有数据存储连接与 root 轮换、插件注册（sha256）、Kafka CA、broker 身份、CI 的 Kafka 身份 | 只能用 break-glass root token：`make break-glass && make vault-layer0 && make break-glass-end` |
 | Layer 1 `vault-config` | 策略、群组映射、OIDC/k8s 角色、DB 角色、Kafka 客户端证书角色、topic 与 ACL | MR + 流水线 |
 
-这样即使某个 MR 被合并，也无法关闭审计，也无法扩大流水线自身的权限。
+这样流水线的 token 不能直接关闭审计，也不能修改它自己的 JWT 角色和策略。但 apply 角色能写其他策略并绑定到身份上，一条恶意合并的 MR 仍可间接拿到 root 权限，所以策略和角色的改动要按 root 变更来评审（见设计文档「威胁模型与安全加固」）。
 
 ### 运维
 
