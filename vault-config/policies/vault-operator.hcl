@@ -1,4 +1,4 @@
-# acme/vault-admins — operate Vault, review MRs. Read-only on configuration:
+# vault-admins (GitLab access/vault/admins) — operate Vault, review MRs. Read-only on configuration:
 # every configuration change goes through acme/vault-config.
 # No access to secret values (kv/data/*) or credentials (database/creds/*).
 
@@ -79,9 +79,27 @@ path "sys/leases/revoke/*" {
 path "sys/leases/revoke-prefix/database/creds/*" {
   capabilities = ["update", "sudo"]
 }
-# Disable the Vault entity of someone who left, effective immediately.
+# Disable the Vault entity of someone who left, effective immediately. Only the
+# disabled flag: an update may otherwise set the entity's policies, and an
+# operator could give their own entity any policy (vault-config-apply included),
+# bypassing the merge request.
 path "identity/entity/id/*" {
   capabilities = ["read", "update"]
+  allowed_parameters = {
+    "disabled" = []
+  }
+}
+# Lock someone out (make gitlab-lockout): find the tokens of their entity and
+# revoke them, together with every lease they hold. An accessor is not a token:
+# this can end someone's session, not use it.
+path "auth/token/accessors" {
+  capabilities = ["list", "sudo"]
+}
+path "auth/token/lookup-accessor" {
+  capabilities = ["update"]
+}
+path "auth/token/revoke-accessor" {
+  capabilities = ["update"]
 }
 
 # ---- health and backups

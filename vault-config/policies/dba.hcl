@@ -1,4 +1,4 @@
-# acme/dba — just-in-time database access and visibility into the engine.
+# dba (GitLab access/vault/dba) — just-in-time database access and visibility into the engine.
 # Role definitions themselves are changed through MRs.
 
 path "database/creds/dba-admin" {

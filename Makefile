@@ -11,7 +11,8 @@ VAULT_ADDR := http://vault.127.0.0.1.nip.io:8200
         cluster gitlab gitlab-bootstrap runner mysql redis couchbase clickhouse plugins \
         vault vault-bootstrap kafka app preload \
         verify verify-rotation demo-mr mr-sync lint scan \
-        unseal break-glass break-glass-end vault-layer0 login otp db-users status info
+        unseal break-glass break-glass-end vault-layer0 login otp db-users status info \
+        gitlab-creds gitlab-lockout gitlab-unlock
 
 help: ## Show this help
 	@awk 'BEGIN {FS = ":.*## "} /^[a-z0-9-]+:.*## / {printf "  \033[36m%-18s\033[0m %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -28,9 +29,9 @@ cluster: ## 1. kind cluster, CoreDNS rewrite, namespaces + Pod Security labels
 	$(S)/cluster.sh
 gitlab: ## 2. GitLab CE + short-lived admin token
 	$(S)/gitlab.sh
-gitlab-bootstrap: ## 3. Terraform: groups, users, OIDC app, acme/vault-config, runner; TOTP 2FA enrollment
+gitlab-bootstrap: ## 3. Terraform: users, access/ + acme/ groups, instance hardening, OIDC app, vault-config, 2 runners; TOTP 2FA
 	$(S)/gitlab-bootstrap.sh
-runner: ## 4. GitLab Runner (Kubernetes executor)
+runner: ## 4. GitLab Runners (Kubernetes executor): branch/MR and protected-branch, one namespace each
 	$(S)/runner.sh
 mysql: ## 5. MySQL 8.4 with a bootstrap account for Vault
 	$(S)/mysql.sh
@@ -79,6 +80,14 @@ break-glass-end: ## Revoke the break-glass token
 vault-layer0: ## Re-apply layer 0 (between break-glass and break-glass-end)
 	@test -s .secrets/break-glass-token || { echo "run: make break-glass" >&2; exit 1; }
 	VAULT_TOKEN="$$(cat .secrets/break-glass-token)" $(S)/vault-layer0.sh
+gitlab-creds: ## Inventory GitLab PATs, SSH keys, bot/deploy/trigger tokens; REVOKE=1 revokes rule breakers
+	REVOKE="$(REVOKE)" $(S)/gitlab-creds.sh
+gitlab-lockout: ## Lost GitLab credentials: block AS=<user> in GitLab, disable + revoke in Vault, list activity
+	@test -n "$(AS)" || { echo "usage: make gitlab-lockout AS=<user>" >&2; exit 1; }
+	$(S)/gitlab-lockout.sh lock "$(AS)"
+gitlab-unlock: ## Undo gitlab-lockout for AS=<user>
+	@test -n "$(AS)" || { echo "usage: make gitlab-unlock AS=<user>" >&2; exit 1; }
+	$(S)/gitlab-lockout.sh unlock "$(AS)"
 login: ## Vault token for a GitLab user via OIDC: eval "$(make -s login AS=bob)"
 	@test -n "$(AS)" || { echo "usage: make login AS=alice|bob|carol" >&2; exit 1; }
 	@echo "export VAULT_ADDR=$(VAULT_ADDR) VAULT_TOKEN=$$($(S)/oidc-login.sh $(AS))"
@@ -89,14 +98,14 @@ db-users: ## MySQL accounts right now (Vault-generated ones start with v-)
 	@kubectl --context $(KCTX) -n mysql exec mysql-0 -- sh -c \
 	  'mysql --protocol=socket -uroot -p"$$MYSQL_ROOT_PASSWORD" -t -e "SELECT user, host, max_user_connections FROM mysql.user WHERE user NOT LIKE \"mysql.%\" ORDER BY user" 2>/dev/null'
 status: ## Pods and Vault seal status
-	@for ns in gitlab gitlab-runner vault mysql redis couchbase clickhouse kafka demo-app; do \
+	@for ns in gitlab gitlab-runner gitlab-runner-protected vault mysql redis couchbase clickhouse kafka demo-app; do \
 	  kubectl --context $(KCTX) -n $$ns get pods --no-headers | sed "s/^/$$ns  /"; done
 	@curl -s $(VAULT_ADDR)/v1/sys/seal-status | jq -c '{sealed, version, t, n}'
 info: ## URLs and where the demo credentials live
 	@echo "GitLab    http://gitlab.127.0.0.1.nip.io:8929   (root password: .secrets/gitlab-root-password)"
 	@echo "Vault UI  $(VAULT_ADDR)   (method: OIDC, role: gitlab)"
 	@echo "demo-app  http://localhost:8080"
-	@echo "Users     alice=vault-admins  bob=app-team  carol=dba  eve=no team (denied by Vault)"
+	@echo "Users     access/vault/: alice=admins  bob=app-team  carol=dba;  eve=acme/developers only (denied by Vault)"
 	@echo "Stores    MySQL, Redis, Couchbase, ClickHouse (dynamic users), Kafka (mTLS, Vault PKI)"
 	@echo "          break-glass only: .secrets/couchbase-admin-password, ClickHouse default@localhost"
 	@echo "          passwords: jq . .secrets/gitlab-users.json"

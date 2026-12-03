@@ -1,17 +1,19 @@
-# Who gets what: GitLab group (OIDC "groups" claim) -> Vault policies.
-# Onboarding/offboarding happens in GitLab; this file only changes when a team
-# or its permissions change.
+# Who gets what: GitLab authorization group (OIDC "groups" claim) -> Vault policies.
+# Only the leaf groups under access/vault/ count; code groups under acme/ never
+# do (design doc, "统一授权组树"). Onboarding and offboarding happen in GitLab;
+# this file only changes when a team or its permissions change. Aliases match the
+# group path as a string: renaming a GitLab group silently breaks the mapping.
 locals {
   teams = {
-    "acme/vault-admins" = {
+    "access/vault/admins" = {
       name     = "vault-admins"
       policies = ["vault-operator"]
     }
-    "acme/dba" = {
+    "access/vault/dba" = {
       name     = "dba"
       policies = ["dba"]
     }
-    "acme/app-team" = {
+    "access/vault/app-team" = {
       name     = "app-team"
       policies = ["app-developer"]
     }

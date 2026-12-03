@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Step 3: people, groups, the Vault OIDC application, acme/vault-config, runner,
+# Step 3: people, the authorization group tree access/ and its blocked Owner, the
+# code group acme/, the Vault OIDC application, acme/vault-config, two runners,
 # and TOTP two-factor enrollment for root and the demo users.
 source "$(dirname "$0")/lib.sh"
 require terraform jq curl kubectl
@@ -27,6 +28,19 @@ TF_VAR_protect_main="$protect_main" \
   terraform -chdir="$TF_DIR" apply -input=false -auto-approve
 
 client_id="$(terraform -chdir="$TF_DIR" output -raw oidc_client_id)"
+
+# root became an Owner of access/ by creating it, and would inherit every
+# authorization group (Vault admin included) through the OIDC groups claim.
+# Terraform made the blocked account access-owner its Owner; root now leaves.
+access_id="$(terraform -chdir="$TF_DIR" output -raw access_group_id)"
+root_id="$(gl_api GET "/users?username=root" | jq -r '.[0].id')"
+if gl_api GET "/groups/$access_id/members/$root_id" >/dev/null 2>&1; then
+  log "Removing root from access/"
+  gl_api DELETE "/groups/$access_id/members/$root_id" >/dev/null
+fi
+owners="$(gl_api GET "/groups/$access_id/members?per_page=100" | jq -r '[.[] | select(.access_level == 50) | "\(.username):\(.state)"] | join(" ")')"
+[ "$owners" = "access-owner:blocked" ] || die "access/ Owners should be only the blocked access-owner, found: $owners"
+ok "access/ has no human members; Owner: access-owner (blocked)"
 
 # GitLab has no API flag for "trusted" applications (skip the consent screen for
 # a first-party app) and admin-created users may be forced to change their

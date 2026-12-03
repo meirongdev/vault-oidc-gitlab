@@ -15,27 +15,43 @@ variable "gitlab_token" {
   ephemeral   = true
 }
 
-variable "teams" {
-  description = "Leaf groups under acme/; each maps to a Vault policy in vault-config."
+variable "vault_roles" {
+  description = "Leaf groups under access/vault/; each maps to a Vault policy in vault-config/teams.tf."
   type        = map(string)
   default = {
-    "vault-admins" = "Operate Vault, review and merge acme/vault-config"
-    "dba"          = "Own the database secrets engine roles"
-    "app-team"     = "Build demo-app; owns kv/demo-app"
+    "admins"   = "Vault: vault-admins (vault-operator)"
+    "dba"      = "Vault: dba"
+    "app-team" = "Vault: app-team (app-developer)"
   }
 }
 
+# The person list is data: GitLab is one reader of it (a dedicated IdP can be
+# another later; design doc, "身份提供方演进").
 variable "users" {
-  description = "Demo people. team = null means 'not in any Vault group' (negative test)."
+  description = <<-EOT
+    Demo people.
+      vault_role   leaf group under access/vault/ (Vault access), or null
+      vault_config role on acme/vault-config: developer proposes, maintainer merges and applies
+      code_group   code collaboration subgroup of acme/ (never an authorization source)
+  EOT
   type = map(object({
-    name = string
-    team = optional(string)
+    name         = string
+    vault_role   = optional(string)
+    vault_config = optional(string)
+    code_group   = optional(string)
   }))
   default = {
-    alice = { name = "Alice (Vault admin)", team = "vault-admins" }
-    bob   = { name = "Bob (app developer)", team = "app-team" }
-    carol = { name = "Carol (DBA)", team = "dba" }
-    eve   = { name = "Eve (no Vault access)" }
+    alice = { name = "Alice (Vault admin)", vault_role = "admins", vault_config = "maintainer" }
+    bob   = { name = "Bob (app developer)", vault_role = "app-team", vault_config = "developer" }
+    carol = { name = "Carol (DBA)", vault_role = "dba", vault_config = "developer" }
+    # Negative test: in a code group under acme/ (the old bound_claims acme/*
+    # would have let her in), but in no access/vault/* group.
+    eve = { name = "Eve (no Vault access)", code_group = "developers" }
+  }
+
+  validation {
+    condition     = alltrue([for u in values(var.users) : u.vault_config == null || contains(["developer", "maintainer"], coalesce(u.vault_config, "x"))])
+    error_message = "vault_config must be developer or maintainer."
   }
 }
 

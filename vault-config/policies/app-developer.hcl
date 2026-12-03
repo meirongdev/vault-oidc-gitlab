@@ -1,4 +1,4 @@
-# acme/app-team — self-service for the demo-app's static configuration and
+# app-team (GitLab access/vault/app-team) — self-service for the demo-app's static configuration and
 # short-lived read-only access to its data stores for debugging.
 
 path "kv/data/demo-app/*" {

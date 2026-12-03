@@ -76,7 +76,10 @@ check "root and every demo user have 2FA enabled" is "$tfa_off" ""
 root_id="$(gl_api GET "/users?username=root" | jq -r '.[0].id')"
 pat="$(gl_api POST "/users/$root_id/personal_access_tokens" --data-urlencode "name=verify-no-admin-mode" --data "scopes[]=api" \
   --data "expires_at=$(date -v+1d +%F 2>/dev/null || date -d tomorrow +%F)")"
-pat_status() { curl -s -o /dev/null -w '%{http_code}' -H @<(printf 'PRIVATE-TOKEN: %s\n' "$(jq -r .token <<<"$pat")") "$GITLAB_URL/api/v4$1"; }
+pat_status() { # pat_status PATH [curl args]: HTTP status with the PAT in $pat
+  local path="$1"; shift
+  curl -s -o /dev/null -w '%{http_code}' -H @<(printf 'PRIVATE-TOKEN: %s\n' "$(jq -r .token <<<"$pat")") "$@" "$GITLAB_URL/api/v4$path"
+}
 check "root PAT without admin_mode scope: admin API refused" is "$(pat_status /application/settings)" 403
 check "root PAT without admin_mode scope: regular API allowed" is "$(pat_status /user)" 200
 gl_api DELETE "/personal_access_tokens/$(jq -r .id <<<"$pat")" >/dev/null
@@ -84,20 +87,51 @@ login_error() { { "$ROOT_DIR/scripts/oidc-login.sh" "$@" >/dev/null; } 2>&1; } #
 check "right password + wrong one-time code: GitLab refuses the sign-in" \
   grep -q "GitLab rejected the one-time code" <<<"$(GITLAB_OTP=000000 login_error eve)"
 
+log "GitLab: authorization groups, instance settings, credentials"
+check "nobody can create top-level groups (no squatting on access/*)" jq -e '.can_create_group == false' <<<"$settings"
+check "Public visibility is restricted to admins" jq -e '.restricted_visibility_levels | index("public")' <<<"$settings"
+check "sessions end 8 h after sign-in, activity does not extend them" \
+  jq -e '.session_expire_delay == 480 and .session_expire_from_init' <<<"$settings"
+check "feed tokens are disabled" jq -e .disable_feed_token <<<"$settings"
+members() { gl_api GET "/groups/${1//\//%2F}/members?per_page=100"; } # direct members
+check "access/ Owner is only the blocked account access-owner" \
+  is "$(members access | jq -c '[.[] | [.username, .state, .access_level]]')" '[["access-owner","blocked",50]]'
+check "access/vault has no direct members" is "$(members access/vault | jq length)" 0
+leaf_roles="$(for g in admins dba app-team; do members "access/vault/$g" | jq -r '.[].access_level'; done | sort -u)"
+check "people in access/vault/* leaf groups are Guests (cannot manage members)" is "$leaf_roles" 10
+check "vault-config roles are granted on the project: alice Maintainer, bob and carol Developer" \
+  is "$(gl_api GET "/projects/${VAULT_CONFIG_PROJECT//\//%2F}/members?per_page=100" | jq -c '[.[] | select(.username != "root") | [.username, .access_level]] | sort')" \
+  '[["alice",40],["bob",30],["carol",30]]'
+# alice merges vault-config, but is only a Guest in her authorization group:
+# her (stolen) PAT cannot put anyone into access/vault/admins.
+alice_id="$(gl_api GET "/users?username=alice" | jq -r '.[0].id')" eve_id="$(gl_api GET "/users?username=eve" | jq -r '.[0].id')"
+pat="$(gl_api POST "/users/$alice_id/personal_access_tokens" --data-urlencode "name=verify-add-member" --data "scopes[]=api" \
+  --data "expires_at=$(date -v+1d +%F 2>/dev/null || date -d tomorrow +%F)")"
+check "alice's api PAT cannot add eve to access/vault/admins" \
+  is "$(pat_status /groups/access%2Fvault%2Fadmins/members -X POST --data "user_id=$eve_id" --data access_level=10)" 403
+gl_api DELETE "/personal_access_tokens/$(jq -r .id <<<"$pat")" >/dev/null
+check "credential inventory is clean (make gitlab-creds)" "$ROOT_DIR/scripts/gitlab-creds.sh"
+
 log "OIDC login and group -> policy mapping"
 declare -A TOKEN
 for u in alice bob carol; do TOKEN[$u]="$("$ROOT_DIR/scripts/oidc-login.sh" "$u")"; done
 policies() { curl -fsS -H "X-Vault-Token: $1" "$VAULT_URL/v1/auth/token/lookup-self" | jq -r '.data.identity_policies | join(",")'; }
-check "alice (acme/vault-admins) -> vault-operator" is "$(policies "${TOKEN[alice]}")" "vault-operator"
-check "bob (acme/app-team) -> app-developer" is "$(policies "${TOKEN[bob]}")" "app-developer"
-check "carol (acme/dba) -> dba" is "$(policies "${TOKEN[carol]}")" "dba"
-check "eve (no acme/* group) passes GitLab sign-in but Vault rejects the login" grep -q "Vault rejected the login" <<<"$(login_error eve)"
+check "alice (access/vault/admins) -> vault-operator" is "$(policies "${TOKEN[alice]}")" "vault-operator"
+check "bob (access/vault/app-team) -> app-developer" is "$(policies "${TOKEN[bob]}")" "app-developer"
+check "carol (access/vault/dba) -> dba" is "$(policies "${TOKEN[carol]}")" "dba"
+check "eve (code group acme/developers only) passes GitLab sign-in but Vault rejects the login" grep -q "Vault rejected the login" <<<"$(login_error eve)"
+check "root (instance admin, no authorization group) is rejected by Vault too" grep -q "Vault rejected the login" <<<"$(login_error root)"
+oidc_role="$(curl -fsS -H "X-Vault-Token: ${TOKEN[alice]}" "$VAULT_URL/v1/auth/oidc/role/gitlab")"
+check "the OIDC role admits only groups under access/vault/" is "$(jq -c .data.bound_claims.groups <<<"$oidc_role")" '["access/vault/*"]'
 
 log "Least privilege"
 check "alice can read policies" is "$(status "${TOKEN[alice]}" GET sys/policies/acl/demo-app)" 200
 check "alice cannot write policies (changes go through MRs)" is "$(status "${TOKEN[alice]}" PUT sys/policies/acl/pwn '{"policy":"path \"*\" {capabilities=[\"sudo\"]}"}')" 403
 check "alice cannot read secret values" is "$(status "${TOKEN[alice]}" GET kv/data/demo-app/config)" 403
 check "alice cannot disable audit" is "$(status "${TOKEN[alice]}" DELETE sys/audit/stdout)" 403
+alice_entity="$(curl -fsS -H "X-Vault-Token: ${TOKEN[alice]}" "$VAULT_URL/v1/auth/token/lookup-self" | jq -r .data.entity_id)"
+check "alice cannot give her own entity a policy (entity updates: disabled flag only)" \
+  is "$(status "${TOKEN[alice]}" POST "identity/entity/id/$alice_entity" '{"policies":["vault-config-apply"]}')" 403
 check "bob can read kv/demo-app/config" is "$(status "${TOKEN[bob]}" GET kv/data/demo-app/config)" 200
 check "bob cannot get app-rw credentials" is "$(status "${TOKEN[bob]}" GET database/creds/app-rw)" 403
 check "bob cannot get dba-admin credentials" is "$(status "${TOKEN[bob]}" GET database/creds/dba-admin)" 403
@@ -244,6 +278,31 @@ plan_status="$(gl_api GET "/projects/$project_id/jobs?scope[]=success&per_page=5
 check "a plan job on main has succeeded" test "$plan_status" -ge 1
 protect="$(gl_api GET "/projects/$project_id/protected_branches/main" | jq -r '.push_access_levels[0].access_level')"
 check "main of acme/vault-config: nobody can push directly" is "$protect" 0
+runners="$(for r in $(gl_api GET "/runners/all?per_page=50" | jq -r '.[].id'); do gl_api GET "/runners/$r"; done | jq -s .)"
+protected_runner="$(jq -r '.[] | select(.tag_list == ["kind-protected"]) | .id' <<<"$runners")"
+check "the kind-protected runner takes jobs of protected branches only, tagged jobs only" \
+  is "$(jq -c '[.[] | select(.id == '"${protected_runner:-0}"') | .access_level, .run_untagged]' <<<"$runners")" '["ref_protected",false]'
+latest() { gl_api GET "/projects/$project_id/pipelines?$1&status=success&per_page=1" | jq -r '.[0].id'; }
+runners_of() { gl_api GET "/projects/$project_id/pipelines/$1/jobs?per_page=50" | jq -r '[.[].runner.id] | unique | map(tostring) | join(",")'; }
+check "main pipeline jobs ran on the protected runner only" is "$(runners_of "$(latest ref=main)")" "$protected_runner"
+mr_runners="$(runners_of "$(latest source=merge_request_event)")"
+check "MR pipeline jobs never ran on the protected runner" fails grep -qw "$protected_runner" <<<"$mr_runners"
+check "the plan of main passed the policy check before apply" \
+  is "$(gl_api GET "/projects/$project_id/pipelines/$(latest ref=main)/jobs?per_page=50" | jq -r '.[] | select(.name == "policy") | .status')" success
+# CI roles accept only the runners' pod range: a job's ID token replayed from
+# outside the cluster is refused before it is even looked at.
+ci_login='{"role":"vault-config-plan","jwt":"x.y.z"}'
+check "CI role login from outside the cluster: refused by source address" \
+  grep -q "permission denied" <<<"$(curl -s -X POST --data "$ci_login" "$VAULT_URL/v1/auth/gitlab-ci/login")"
+in_cluster() { # POST from a throwaway pod (same pattern as probe() below)
+  local pod="ci-probe-$RANDOM"
+  k -n default run "$pod" --restart=Never --image=curlimages/curl:8.17.0 --command -- \
+    curl -s -X POST --data "$ci_login" http://vault.vault.svc:8200/v1/auth/gitlab-ci/login >/dev/null
+  k -n default wait --for=jsonpath='{.status.phase}'=Succeeded "pod/$pod" --timeout=90s >/dev/null 2>&1 || true
+  k -n default logs "$pod" 2>/dev/null
+  k -n default delete pod "$pod" --wait=false >/dev/null 2>&1 || true
+}
+check "control: the same login from a pod reaches token validation" grep -q "error validating token" <<<"$(in_cluster)"
 
 if [ "${VERIFY_ROTATION:-0}" = "1" ]; then
   log "Credential rotation (waiting up to ~11 minutes)"
@@ -286,6 +345,17 @@ if [ "${VERIFY_ROTATION:-0}" = "1" ]; then
   }
   check "after the old certificate expired, messages still reach Kafka" published
 fi
+
+log "Lost GitLab credentials: lock bob out, then let him back in"
+lockout_out="$("$ROOT_DIR/scripts/gitlab-lockout.sh" lock bob 2>&1)"
+check "lockout: bob is blocked in GitLab" is "$(gl_api GET "/users?username=bob" | jq -r '.[0].state')" blocked
+check "lockout: bob's Vault token stops working at once" is "$(status "${TOKEN[bob]}" GET auth/token/lookup-self)" 403
+check "lockout: his tokens were revoked by entity" grep -Eq "[1-9][0-9]* token\(s\) of the entity revoked" <<<"$lockout_out"
+check "lockout: bob gets no new Vault token through GitLab" fails "$ROOT_DIR/scripts/oidc-login.sh" bob
+"$ROOT_DIR/scripts/gitlab-lockout.sh" unlock bob >/dev/null 2>&1
+bob_again="$("$ROOT_DIR/scripts/oidc-login.sh" bob 2>/dev/null || true)"
+check "unlock: bob signs in again with app-developer" is "$(policies "$bob_again" 2>/dev/null)" app-developer
+curl -s -o /dev/null -X POST -H "X-Vault-Token: $bob_again" "$VAULT_URL/v1/auth/token/revoke-self"
 
 for u in alice bob carol; do curl -s -o /dev/null -X POST -H "X-Vault-Token: ${TOKEN[$u]}" "$VAULT_URL/v1/auth/token/revoke-self"; done
 echo

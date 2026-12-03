@@ -31,7 +31,7 @@ vault token lookup >/dev/null 2>&1 || die "initial root token is not valid (alre
 
 # ------------------------------------------------------------------ seed KV
 if ! vault kv get -mount=kv demo-app/config >/dev/null 2>&1; then
-  log "Seeding kv/demo-app/config (owned by acme/app-team from now on)"
+  log "Seeding kv/demo-app/config (owned by app-team, access/vault/app-team, from now on)"
   vault kv put -mount=kv demo-app/config banner="Hello from Vault KV - edit me as bob" >/dev/null
 fi
 

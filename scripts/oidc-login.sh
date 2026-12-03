@@ -14,7 +14,11 @@ require curl jq python3
 
 user="${1:?usage: oidc-login.sh USERNAME}"
 users_file="$SECRETS_DIR/gitlab-users.json"
-[ "$(jq -r --arg u "$user" '.[$u] // empty' "$users_file")" ] || die "unknown user $user"
+# The user's GitLab password on stdout (root's is kept apart from the others).
+password() {
+  if [ "$user" = root ]; then cat "$SECRETS_DIR/gitlab-root-password"; else jq -r --arg u "$user" '.[$u]' "$users_file"; fi
+}
+[ "$user" = root ] || [ "$(jq -r --arg u "$user" '.[$u] // empty' "$users_file")" ] || die "unknown user $user"
 
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
@@ -41,7 +45,7 @@ auth_url="$(jq -nc --arg r "$redirect" --arg n "$nonce" '{role: "gitlab", redire
 csrf="$(curl -fsS -c "$jar" -b "$jar" "$GITLAB_URL/users/sign_in" |
   sed -nE 's/.*name="authenticity_token" value="([^"]+)".*/\1/p' | head -1)"
 [ -n "$csrf" ] || die "no CSRF token on the GitLab sign-in page"
-jq -r --arg u "$user" '.[$u]' "$users_file" | tr -d '\n' |
+password | tr -d '\n' |
   curl -fsS -o "$work/signin.html" -c "$jar" -b "$jar" -X POST "$GITLAB_URL/users/sign_in" \
     --data-urlencode "authenticity_token=$csrf" \
     --data-urlencode "user[login]=$user" \

@@ -13,14 +13,16 @@ resource "vault_jwt_auth_backend_role" "gitlab" {
     name               = "name"
   }
 
-  # "groups" comes from GitLab's userinfo endpoint (full paths, e.g. acme/dba).
+  # "groups" comes from GitLab's userinfo endpoint: full paths, including
+  # groups inherited from an ancestor (e.g. access/vault/dba).
   groups_claim = "groups"
   oidc_scopes  = ["openid", "profile", "email"]
 
-  # Only members of an acme/* subgroup may sign in at all.
+  # Only members of a Vault authorization group may sign in at all; people in
+  # code groups (acme/*) or in other tools' groups (access/argocd/*) may not.
   bound_claims_type = "glob"
   bound_claims = {
-    groups = "acme/*"
+    groups = "access/vault/*"
   }
 
   allowed_redirect_uris = [

@@ -32,11 +32,12 @@ resource "vault_jwt_auth_backend_role" "vault_config_plan" {
   bound_claims = {
     project_path = var.vault_config_project
   }
-  claim_mappings = local.ci_claim_mappings
-  token_policies = [vault_policy.vault_config_plan.name]
-  token_ttl      = 600
-  token_max_ttl  = 900
-  token_type     = "batch"
+  claim_mappings    = local.ci_claim_mappings
+  token_policies    = [vault_policy.vault_config_plan.name]
+  token_bound_cidrs = var.ci_runner_cidrs
+  token_ttl         = 600
+  token_max_ttl     = 900
+  token_type        = "batch"
 }
 
 # Only pipelines on the protected main branch may change Vault.
@@ -52,9 +53,10 @@ resource "vault_jwt_auth_backend_role" "vault_config_apply" {
     ref_type      = "branch"
     ref_protected = "true"
   }
-  claim_mappings = local.ci_claim_mappings
-  token_policies = [vault_policy.vault_config_apply.name]
-  token_ttl      = 900
-  token_max_ttl  = 1800
-  token_type     = "batch"
+  claim_mappings    = local.ci_claim_mappings
+  token_policies    = [vault_policy.vault_config_apply.name]
+  token_bound_cidrs = var.ci_runner_cidrs
+  token_ttl         = 900
+  token_max_ttl     = 1800
+  token_type        = "batch"
 }

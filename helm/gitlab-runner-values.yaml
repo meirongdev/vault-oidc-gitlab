@@ -1,6 +1,9 @@
 # GitLab Runner chart 0.95.1 (Runner 19.6.1), Kubernetes executor.
-# The runner authentication token (glrt-...) is created by bootstrap/gitlab
-# (gitlab_user_runner) and stored in Secret gitlab-runner-token by scripts/runner.sh.
+# Installed twice by scripts/runner.sh, once per namespace: gitlab-runner
+# (branches and MRs) and gitlab-runner-protected (protected branches only).
+# Each release's runner authentication token (glrt-...) is created by
+# bootstrap/gitlab (gitlab_user_runner) and stored in Secret gitlab-runner-token
+# of that namespace. Job pods run in the release's own namespace.
 gitlabUrl: http://gitlab.127.0.0.1.nip.io:8929/
 concurrent: 4
 checkInterval: 5
@@ -14,7 +17,7 @@ runners:
   config: |
     [[runners]]
       [runners.kubernetes]
-        namespace = "gitlab-runner"
+        namespace = "{{ .Release.Namespace }}"
         image = "alpine:3.22"
         privileged = false
         allow_privilege_escalation = false

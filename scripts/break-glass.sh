@@ -6,12 +6,11 @@
 #
 # In real life each key holder submits their own share from their own machine
 # (vault operator generate-root -nonce=...); this script plays all holders.
-# Keys and the encoded token travel over stdin, never as process arguments.
-# Known gap: the one-time password is passed to `vault operator generate-root`
-# as -otp=... (visible in the process list while it runs); see the design
-# doc's hardening table.
+# Keys, the encoded token and the one-time password travel over stdin, never as
+# process arguments (`vault operator generate-root -decode` only takes the
+# one-time password as -otp=..., visible in the process list).
 source "$(dirname "$0")/lib.sh"
-require curl jq vault
+require curl jq vault python3
 
 init="$SECRETS_DIR/vault-init.json"
 token_file="$SECRETS_DIR/break-glass-token"
@@ -35,8 +34,18 @@ start)
   done
   [ "$(jq -r .complete <<<"$resp")" = "true" ] || die "generate-root did not complete"
 
-  jq -r .encoded_token <<<"$resp" |
-    VAULT_ADDR="$VAULT_URL" vault operator generate-root -decode=- -otp="$otp" >"$token_file"
+  # encoded_token = base64(root token XOR one-time password). printf is a shell
+  # builtin, so neither value appears in any process's argv.
+  printf '%s\n%s\n' "$(jq -r .encoded_token <<<"$resp")" "$otp" | python3 -I -c '
+import base64, sys
+encoded, otp = sys.stdin.read().split()
+raw = base64.b64decode(encoded + "=" * (-len(encoded) % 4))
+if len(raw) != len(otp):
+    sys.exit("encoded token and one-time password differ in length")
+sys.stdout.write(bytes(a ^ b for a, b in zip(raw, otp.encode())).decode())
+' >"$token_file"
+  curl -fsS -o /dev/null -H @<(printf 'X-Vault-Token: %s\n' "$(cat "$token_file")") "$VAULT_URL/v1/auth/token/lookup-self" ||
+    die "the decoded token does not work"
   ok "Temporary root token written to .secrets/break-glass-token (every use is audited)"
   echo
   echo "    export VAULT_TOKEN=\$(cat .secrets/break-glass-token)"

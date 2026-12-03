@@ -215,8 +215,9 @@ spec:
           requests:
             storage: 2Gi
 ---
-# Default-deny ingress. Clients: demo-app, CI jobs (Terraform's Kafka provider)
-# and the broker itself (its advertised address loops back through the Service).
+# Default-deny ingress. Clients: demo-app, CI jobs (Terraform's Kafka provider:
+# MR plans in gitlab-runner, main plan/apply in gitlab-runner-protected) and the
+# broker itself (its advertised address loops back through the Service).
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -235,6 +236,8 @@ spec:
             matchLabels: { app.kubernetes.io/name: demo-app }
         - namespaceSelector:
             matchLabels: { kubernetes.io/metadata.name: gitlab-runner }
+        - namespaceSelector:
+            matchLabels: { kubernetes.io/metadata.name: gitlab-runner-protected }
         - podSelector:
             matchLabels: { app.kubernetes.io/name: kafka }
       ports:

@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # Merge-request workflow helpers for acme/vault-config (GitLab API).
 # Source after lib.sh. Persona tokens are short-lived PATs (admin API), revoked
-# on exit: bob (acme/app-team, Developer) proposes, alice (acme/vault-admins,
-# Maintainer) approves, merges and plays the manual apply job.
+# on exit (a demo exception to the "no api PAT for core people" rule): bob
+# (Developer on acme/vault-config) proposes, alice (Maintainer) approves, merges
+# and plays the manual apply job. Their Vault access (access/vault/app-team,
+# access/vault/admins) is unrelated to these project roles.
 # shellcheck disable=SC2034  # P/PROJECT are used by the sourcing scripts
 
 PROJECT="$(gl_api GET "/projects/${VAULT_CONFIG_PROJECT//\//%2F}" | jq -r .id)"
@@ -46,6 +48,9 @@ job_log() { # job_log JOB_ID: trace without ANSI colours and GitLab's line prefi
 plan_summary() { # plan_summary JOB_ID [EXTRA_REGEX]
   job_log "$1" | grep -E "${2:+$2|}# .* will be |# .* must be |^Plan:|No changes" | sed 's/^/      /'
 }
+policy_summary() { # policy_summary JOB_ID: conftest findings for the reviewer
+  job_log "$1" | grep -E "^(WARN|FAIL) |tests, " | sed 's/^/      /'
+}
 
 # mr_open BRANCH TITLE DESCRIPTION ACTIONS_JSON -> prints MR iid (bob commits + opens)
 mr_open() {
@@ -60,15 +65,20 @@ mr_open() {
   jq -r .iid <<<"$mr"
 }
 
-# mr_plan IID -> prints the plan job id of the MR pipeline (read-only role)
+# mr_plan IID -> prints the plan job id of the MR pipeline (read-only role),
+# once the policy check on that plan has passed too
 mr_plan() {
-  local iid="$1" start=$SECONDS pipeline=""
+  local iid="$1" start=$SECONDS pipeline="" plan_job policy_job
   until [ -n "$pipeline" ] && [ "$pipeline" != null ]; do
     pipeline="$(gl_api GET "$P/merge_requests/$iid/pipelines" | jq -r 'max_by(.id).id // empty')"
     [ $((SECONDS - start)) -lt 120 ] || die "no MR pipeline appeared"
     sleep 3
   done
-  wait_job "$pipeline" plan success
+  plan_job="$(wait_job "$pipeline" plan success)"
+  policy_job="$(wait_job "$pipeline" policy success)"
+  ok "MR pipeline: policy check passed" >&2
+  policy_summary "$policy_job" >&2
+  echo "$plan_job"
 }
 
 # mr_merge_apply IID [EXTRA_REGEX]: alice approves + merges; main pipeline plans
@@ -95,6 +105,8 @@ mr_merge_apply() {
   plan_job="$(wait_job "$pipeline" plan success)"
   ok "pipeline $pipeline: plan succeeded"
   plan_summary "$plan_job" "$extra"
+  wait_job "$pipeline" policy success >/dev/null
+  ok "pipeline $pipeline: policy check passed"
   apply_job="$(wait_job "$pipeline" apply manual)"
   c="$(code_as bob POST "$P/jobs/$apply_job/play")"
   [ "$c" = 403 ] && ok "bob cannot run apply (HTTP $c)" || die "bob could play apply?! (HTTP $c)"

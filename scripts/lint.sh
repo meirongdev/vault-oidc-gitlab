@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Static checks for everything in this repo (no cluster needed):
-#   terraform fmt/validate, kubeconform, shellcheck, gitleaks, trivy config (IaC misconfig).
-# kubeconform, shellcheck and gitleaks run from pinned container images when
+#   terraform fmt/validate, conftest (unit tests of the plan policy),
+#   kubeconform, shellcheck, gitleaks, trivy config (IaC misconfig).
+# conftest, kubeconform, shellcheck and gitleaks run from pinned container images when
 # missing on the host; trivy always runs in a container; terraform must be installed.
 source "$(dirname "$0")/lib.sh"
 require docker
@@ -11,6 +12,7 @@ TRIVY_IMAGE="aquasec/trivy:0.77.0"
 SHELLCHECK_IMAGE="koalaman/shellcheck:v0.11.0"
 GITLEAKS_IMAGE="zricethezav/gitleaks:v8.30.1"
 KUBECONFORM_IMAGE="ghcr.io/yannh/kubeconform:v0.8.0"
+CONFTEST_IMAGE="openpolicyagent/conftest:v0.71.1" # same as vault-config/.gitlab-ci.yml
 failed=0
 step() { local d="$1"; shift; if "$@"; then ok "$d"; else warn "FAIL: $d"; failed=1; fi; }
 run() { # run TOOL IMAGE ARGS...  -> host binary if present, else container
@@ -29,6 +31,9 @@ for d in bootstrap/gitlab bootstrap/vault vault-config; do
   step "terraform validate $d" env TF_DATA_DIR="$ROOT_DIR/.cache/terraform/${d//\//-}" bash -c \
     "terraform -chdir='$d' init -backend=false -input=false >/dev/null && terraform -chdir='$d' validate -no-color >/dev/null"
 done
+
+log "plan policy (vault-config/policy)"
+step "conftest verify" docker run --rm -v "$ROOT_DIR/vault-config":/src:ro -w /src "$CONFTEST_IMAGE" verify --no-color --policy policy
 
 log "kubernetes manifests"
 step "kubeconform (strict)" run kubeconform "$KUBECONFORM_IMAGE" -strict -summary -output text k8s/

@@ -1,20 +1,32 @@
 # acme/vault-config pipeline
 #
-#  MR / branch pipelines : fmt+validate -> gitleaks + trivy -> plan (read-only role)
-#  protected main        : fmt+validate -> gitleaks + trivy -> plan -> apply (manual)
+#  MR / branch pipelines : fmt+validate -> gitleaks + trivy -> plan (read-only role) -> policy
+#  protected main        : fmt+validate -> gitleaks + trivy -> plan -> policy -> apply (manual)
 #
 # No Vault token is stored in GitLab. Each job gets a short-lived id_token
 # (JWT, aud = Vault URL) and exchanges it for a Vault token whose policy depends
 # on the branch: only the protected main branch can obtain write access.
+#
+# Runners: pipelines of the protected main run on the protected runner (tag
+# kind-protected, namespace gitlab-runner-protected), everything else on the
+# branch runner (tag kind). The protected runner only accepts jobs of protected
+# branches, so tagging an MR job kind-protected gets it nowhere.
 
 workflow:
   rules:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      variables:
+        RUNNER_TAG: kind
     - if: $CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS
       when: never
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_COMMIT_REF_PROTECTED == "true"
+      variables:
+        RUNNER_TAG: kind-protected
     - if: $CI_COMMIT_BRANCH
+      variables:
+        RUNNER_TAG: kind
 
-stages: [validate, scan, plan, apply]
+stages: [validate, scan, plan, check, apply]
 
 variables:
   VAULT_URL: "http://vault.127.0.0.1.nip.io:8200"
@@ -36,6 +48,7 @@ default:
     name: hashicorp/terraform:1.17.2
     entrypoint: [""]
   interruptible: true
+  tags: ["$RUNNER_TAG"]
 
 .vault:
   id_tokens:
@@ -95,16 +108,34 @@ plan:
       chg="$(echo "$summary" | sed -nE 's/.* ([0-9]+) to change.*/\1/p')"
       del="$(echo "$summary" | sed -nE 's/.* ([0-9]+) to destroy.*/\1/p')"
       printf '{"create": %s, "update": %s, "delete": %s}\n' "${add:-0}" "${chg:-0}" "${del:-0}" | tee plan.json
+    # The same plan as JSON, for the policy check (same content as plan.cache).
+    - terraform show -json plan.cache > tfplan.json
   artifacts:
-    paths: [plan.cache]
+    paths: [plan.cache, tfplan.json]
     reports:
       terraform: plan.json
     expire_in: 1 week
 
+# Review aid, not a boundary: flags plans that widen access (path "*", sudo or
+# writes on sys/ identity/ auth/ outside reviewed exceptions, Kubernetes roles
+# for runner or Vault namespaces, people mapped outside access/vault/*) and lists
+# every change to who-can-get-what. It runs in GitLab and is defined in this
+# repository, so a merged MR can change it: reviewers must read changes to this
+# file and to policy/ (design doc, "威胁模型与安全加固").
+policy:
+  stage: check
+  needs: [plan]
+  image:
+    name: openpolicyagent/conftest:v0.71.1
+    entrypoint: [""]
+  script:
+    - conftest verify --policy policy
+    - conftest test --policy policy tfplan.json
+
 apply:
   stage: apply
   extends: .vault
-  needs: [plan]
+  needs: [plan, policy]
   interruptible: false
   resource_group: vault-production
   environment:

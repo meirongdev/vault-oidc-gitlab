@@ -73,3 +73,17 @@ variable "kafka_host" {
   type        = string
   default     = "kafka.127.0.0.1.nip.io"
 }
+
+# Where the CI identities may log in from: the kind node's pod range
+# (10.244.0.0/24), except 10.244.0.1. That is the node address that NodePort
+# traffic from the host is masqueraded to, so a CI JWT stolen out of a job and
+# replayed from the laptop (or any client outside the cluster) is refused.
+# Production: the runners' own subnet, with source IPs preserved up to Vault.
+variable "ci_runner_cidrs" {
+  description = "Source CIDRs allowed to use the vault-config CI roles (login and token use)"
+  type        = list(string)
+  default = [
+    "10.244.0.2/31", "10.244.0.4/30", "10.244.0.8/29", "10.244.0.16/28",
+    "10.244.0.32/27", "10.244.0.64/26", "10.244.0.128/25",
+  ]
+}

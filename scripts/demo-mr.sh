@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # The team workflow, end to end, through the GitLab API:
 #
-#   1. bob (acme/app-team, Developer) changes the TTL of the "readonly" DB role on a
+#   1. bob (Developer on acme/vault-config) changes the TTL of the "readonly" DB role on a
 #      branch and opens an MR. The MR pipeline runs a read-only `terraform plan`.
 #   2. bob can neither push to main, nor merge, nor run the apply job.
-#   3. alice (acme/vault-admins, Maintainer) approves and merges.
+#   3. alice (Maintainer on acme/vault-config) approves and merges.
 #   4. The main pipeline plans with the write role; alice plays the manual apply job.
 #   5. The change is live: bob's next readonly credentials have the new TTL.
 #

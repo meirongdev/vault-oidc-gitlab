@@ -61,7 +61,7 @@ spec:
           {{- with secret "pki-kafka/issue/demo-app" "common_name=demo-app" -}}
           {"certificate":{{ .Data.certificate | toJSON }},"private_key":{{ .Data.private_key | toJSON }},"issuing_ca":{{ .Data.issuing_ca | toJSON }},"serial_number":{{ .Data.serial_number | toJSON }},"expiration":{{ .Data.expiration }}}
           {{- end -}}
-        # Static config owned by acme/app-team -> /vault/secrets/config.json
+        # Static config owned by app-team (access/vault/app-team) -> /vault/secrets/config.json
         vault.hashicorp.com/agent-inject-secret-config.json: "kv/data/demo-app/config"
         vault.hashicorp.com/agent-inject-template-config.json: |
           {{- with secret "kv/data/demo-app/config" -}}{{ .Data.data | toJSON }}{{- end -}}
