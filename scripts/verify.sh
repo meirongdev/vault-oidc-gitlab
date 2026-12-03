@@ -2,7 +2,7 @@
 # End-to-end verification of the design's guarantees. Exit code != 0 on failure.
 #   VERIFY_ROTATION=1 scripts/verify.sh   # also wait for an app credential rotation (~5 min)
 source "$(dirname "$0")/lib.sh"
-require curl jq kubectl
+require curl jq kubectl python3
 
 PASS=0 FAIL=0
 check() { # check "description" cmd...
@@ -65,6 +65,25 @@ issuer="$(k -n vault exec vault-0 -c vault -- wget -qO- "$GITLAB_URL/.well-known
 check "in-cluster $GITLAB_HOST reaches GitLab, issuer matches" is "$issuer" "$GITLAB_URL"
 check "host reaches Vault at $VAULT_URL" curl -fsS "$VAULT_URL/v1/sys/health"
 
+log "GitLab sign-in: two-factor authentication and Admin Mode"
+settings="$(gl_api GET /application/settings)"
+check "2FA is required for everyone, admins included, with no grace period" \
+  jq -e '.require_two_factor_authentication and .require_admin_two_factor_authentication and .two_factor_grace_period == 0' <<<"$settings"
+check "Admin Mode is on" jq -e .admin_mode <<<"$settings"
+tfa_off="$(for u in root alice bob carol eve; do gl_api GET "/users?username=$u" | jq -r '.[0] | select(.two_factor_enabled != true) | .username'; done)"
+check "root and every demo user have 2FA enabled" is "$tfa_off" ""
+# An admin PAT without the admin_mode scope is an ordinary user's token.
+root_id="$(gl_api GET "/users?username=root" | jq -r '.[0].id')"
+pat="$(gl_api POST "/users/$root_id/personal_access_tokens" --data-urlencode "name=verify-no-admin-mode" --data "scopes[]=api" \
+  --data "expires_at=$(date -v+1d +%F 2>/dev/null || date -d tomorrow +%F)")"
+pat_status() { curl -s -o /dev/null -w '%{http_code}' -H @<(printf 'PRIVATE-TOKEN: %s\n' "$(jq -r .token <<<"$pat")") "$GITLAB_URL/api/v4$1"; }
+check "root PAT without admin_mode scope: admin API refused" is "$(pat_status /application/settings)" 403
+check "root PAT without admin_mode scope: regular API allowed" is "$(pat_status /user)" 200
+gl_api DELETE "/personal_access_tokens/$(jq -r .id <<<"$pat")" >/dev/null
+login_error() { { "$ROOT_DIR/scripts/oidc-login.sh" "$@" >/dev/null; } 2>&1; } # stderr only
+check "right password + wrong one-time code: GitLab refuses the sign-in" \
+  grep -q "GitLab rejected the one-time code" <<<"$(GITLAB_OTP=000000 login_error eve)"
+
 log "OIDC login and group -> policy mapping"
 declare -A TOKEN
 for u in alice bob carol; do TOKEN[$u]="$("$ROOT_DIR/scripts/oidc-login.sh" "$u")"; done
@@ -72,7 +91,7 @@ policies() { curl -fsS -H "X-Vault-Token: $1" "$VAULT_URL/v1/auth/token/lookup-s
 check "alice (acme/vault-admins) -> vault-operator" is "$(policies "${TOKEN[alice]}")" "vault-operator"
 check "bob (acme/app-team) -> app-developer" is "$(policies "${TOKEN[bob]}")" "app-developer"
 check "carol (acme/dba) -> dba" is "$(policies "${TOKEN[carol]}")" "dba"
-check "eve (no acme/* group) is rejected" fails "$ROOT_DIR/scripts/oidc-login.sh" eve
+check "eve (no acme/* group) passes GitLab sign-in but Vault rejects the login" grep -q "Vault rejected the login" <<<"$(login_error eve)"
 
 log "Least privilege"
 check "alice can read policies" is "$(status "${TOKEN[alice]}" GET sys/policies/acl/demo-app)" 200

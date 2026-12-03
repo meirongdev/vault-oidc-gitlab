@@ -33,13 +33,43 @@ ok()   { printf '\033[1;32m  ✓\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33m  !\033[0m %s\n' "$*" >&2; }
 die()  { printf '\033[1;31m  ✗\033[0m %s\n' "$*" >&2; exit 1; }
 
-# Random alphanumeric string (default 32 chars).
+# Random string (default 32 alphanumeric chars). Usage: rand [LENGTH [CHARSET]]
+# CHARSET must be a subset of the base64 alphabet, e.g. A-Z2-7 for base32.
 rand() {
-  local n="${1:-32}" out=""
+  local n="${1:-32}" set="${2:-A-Za-z0-9}" out=""
   while [ "${#out}" -lt "$n" ]; do
-    out+="$(openssl rand -base64 64 | tr -dc 'A-Za-z0-9')"
+    out+="$(openssl rand -base64 64 | tr -dc "$set")"
   done
   printf '%s' "${out:0:$n}"
+}
+
+# rand_json LENGTH CHARSET NAME... -> {"NAME": "<random>", ...} on stdout.
+# The values pass only through shell builtins and stdin, never through the argv
+# of a process (which `jq --arg` would expose in the process list).
+rand_json() {
+  local len="$1" set="$2" name
+  shift 2
+  for name in "$@"; do printf '%s\t%s\n' "$name" "$(rand "$len" "$set")"; done |
+    jq -Rn '[inputs | split("\t") | {(.[0]): .[1]}] | add'
+}
+
+# Current TOTP code (RFC 6238: SHA-1, 6 digits, 30 s) for the base32 secret on
+# stdin, so the secret never shows up in argv. Usage: totp <secret_file
+totp() {
+  python3 -I -c '
+import base64, hmac, struct, sys, time
+s = sys.stdin.read().strip().upper()
+d = hmac.digest(base64.b32decode(s + "=" * (-len(s) % 8)), struct.pack(">Q", int(time.time()) // 30), "sha1")
+o = d[-1] & 15
+print("%06d" % ((struct.unpack(">I", d[o:o + 4])[0] & 0x7FFFFFFF) % 1000000))
+'
+}
+
+# TOTP secret of a GitLab user (two-factor authentication is enforced).
+totp_secret() {
+  local f="$SECRETS_DIR/gitlab-totp.json"
+  [ -s "$f" ] || die "no .secrets/gitlab-totp.json; run: make gitlab-bootstrap"
+  jq -er --arg u "$1" '.[$u] // empty' "$f" || die "no TOTP secret for $1"
 }
 
 # Read a value from .secrets, or generate + persist it on first use.

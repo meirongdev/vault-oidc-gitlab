@@ -11,7 +11,7 @@ VAULT_ADDR := http://vault.127.0.0.1.nip.io:8200
         cluster gitlab gitlab-bootstrap runner mysql redis couchbase clickhouse plugins \
         vault vault-bootstrap kafka app preload \
         verify verify-rotation demo-mr mr-sync lint scan \
-        unseal break-glass break-glass-end vault-layer0 login db-users status info
+        unseal break-glass break-glass-end vault-layer0 login otp db-users status info
 
 help: ## Show this help
 	@awk 'BEGIN {FS = ":.*## "} /^[a-z0-9-]+:.*## / {printf "  \033[36m%-18s\033[0m %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -28,7 +28,7 @@ cluster: ## 1. kind cluster, CoreDNS rewrite, namespaces + Pod Security labels
 	$(S)/cluster.sh
 gitlab: ## 2. GitLab CE + short-lived admin token
 	$(S)/gitlab.sh
-gitlab-bootstrap: ## 3. Terraform: groups, users, OIDC app, acme/vault-config, runner
+gitlab-bootstrap: ## 3. Terraform: groups, users, OIDC app, acme/vault-config, runner; TOTP 2FA enrollment
 	$(S)/gitlab-bootstrap.sh
 runner: ## 4. GitLab Runner (Kubernetes executor)
 	$(S)/runner.sh
@@ -82,6 +82,9 @@ vault-layer0: ## Re-apply layer 0 (between break-glass and break-glass-end)
 login: ## Vault token for a GitLab user via OIDC: eval "$(make -s login AS=bob)"
 	@test -n "$(AS)" || { echo "usage: make login AS=alice|bob|carol" >&2; exit 1; }
 	@echo "export VAULT_ADDR=$(VAULT_ADDR) VAULT_TOKEN=$$($(S)/oidc-login.sh $(AS))"
+otp: ## Current GitLab 2FA code for a browser sign-in: make otp AS=bob (or root)
+	@test -n "$(AS)" || { echo "usage: make otp AS=root|alice|bob|carol|eve" >&2; exit 1; }
+	@source $(S)/lib.sh && totp_secret "$(AS)" | totp
 db-users: ## MySQL accounts right now (Vault-generated ones start with v-)
 	@kubectl --context $(KCTX) -n mysql exec mysql-0 -- sh -c \
 	  'mysql --protocol=socket -uroot -p"$$MYSQL_ROOT_PASSWORD" -t -e "SELECT user, host, max_user_connections FROM mysql.user WHERE user NOT LIKE \"mysql.%\" ORDER BY user" 2>/dev/null'
@@ -97,3 +100,4 @@ info: ## URLs and where the demo credentials live
 	@echo "Stores    MySQL, Redis, Couchbase, ClickHouse (dynamic users), Kafka (mTLS, Vault PKI)"
 	@echo "          break-glass only: .secrets/couchbase-admin-password, ClickHouse default@localhost"
 	@echo "          passwords: jq . .secrets/gitlab-users.json"
+	@echo "          GitLab requires 2FA: make otp AS=<user> prints the current code"

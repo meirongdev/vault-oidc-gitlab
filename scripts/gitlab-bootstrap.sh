@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Step 3: people, groups, the Vault OIDC application, acme/vault-config, runner.
+# Step 3: people, groups, the Vault OIDC application, acme/vault-config, runner,
+# and TOTP two-factor enrollment for root and the demo users.
 source "$(dirname "$0")/lib.sh"
 require terraform jq curl kubectl
 
@@ -41,6 +42,41 @@ if [ ! -f "$marker" ]; then
     app.update!(trusted: true)
     User.where(username: %w[alice bob carol eve]).update_all(password_expires_at: nil)
     puts 'OK'
+
+# Two-factor authentication is enforced (bootstrap/gitlab). GitLab has no API to
+# enroll someone, so root and the demo users get a TOTP secret through the Rails
+# console. The secrets stay in .secrets/ so scripts can sign in without a phone;
+# `make otp AS=<user>` prints the current code for a browser sign-in. Secrets go
+# in over stdin, never in argv. Someone who enrolled in the UI is left alone.
+totp_file="$SECRETS_DIR/gitlab-totp.json"
+if [ ! -s "$totp_file" ]; then
+  rand_json 32 A-Z2-7 root alice bob carol eve >"$totp_file"
+fi
+tfa_pending() { # users from gitlab-totp.json without two-factor authentication
+  local u
+  for u in $(jq -r 'keys[]' "$totp_file"); do
+    [ "$(gl_api GET "/users?username=$u" | jq -r '.[0].two_factor_enabled')" = true ] || echo "$u"
+  done
+}
+pending="$(tfa_pending)"
+if [ -n "$pending" ]; then
+  log "Enrolling TOTP two-factor authentication: $(tr '\n' ' ' <<<"$pending")"
+  out="$(k -n gitlab exec -i gitlab-0 -c gitlab -- gitlab-rails runner '
+    JSON.parse(STDIN.read).each do |name, secret|
+      u = User.find_by_username!(name)
+      next if u.two_factor_enabled?
+      u.otp_secret = secret
+      u.otp_secret_expires_at = nil
+      u.otp_required_for_login = true
+      u.save!
+    end
+    puts "ENROLLED"
+  ' <"$totp_file" 2>/dev/null)"
+  grep -qx ENROLLED <<<"$out" || die "failed to enroll TOTP"
+  [ -z "$(tfa_pending)" ] || die "two-factor authentication still off for: $(tfa_pending | tr '\n' ' ')"
+fi
+ok "Two-factor authentication enrolled for: $(jq -r 'keys | join(", ")' "$totp_file")"
+
   " 2>/dev/null | grep -q OK || die "failed to mark application as trusted"
   touch "$marker"
 fi

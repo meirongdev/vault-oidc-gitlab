@@ -28,7 +28,7 @@
 | Docker（Docker Desktop / OrbStack） | 至少给 VM 分配 **12 GB 内存**（GitLab 约 3 GB，数据存储合计约 2.5 GB） |
 | kind, kubectl, helm (v3/v4) | 集群与 Vault/Runner 安装 |
 | terraform ≥ 1.11 | 需要 write-only 参数与 ephemeral 变量 |
-| curl, jq, openssl, nc | 脚本依赖 |
+| curl, jq, openssl, nc, python3 | 脚本依赖（python3 只用于计算 GitLab 两步验证码） |
 | 可选：vault CLI、kubeconform、gitleaks、pre-commit | 本机没装 shellcheck/trivy 时，`make lint` 会改用镜像运行 |
 
 ## 快速开始
@@ -42,7 +42,7 @@ make info      # 地址与账号
 
 | 服务 | 地址 |
 | --- | --- |
-| GitLab | http://gitlab.127.0.0.1.nip.io:8929（root 密码在 `.secrets/gitlab-root-password`） |
+| GitLab | http://gitlab.127.0.0.1.nip.io:8929（root 密码在 `.secrets/gitlab-root-password`，两步验证码用 `make otp AS=root`） |
 | Vault UI | http://vault.127.0.0.1.nip.io:8200（Method 选 **OIDC**，Role 为 `gitlab`） |
 | demo-app | http://localhost:8080 |
 
@@ -57,7 +57,7 @@ make info      # 地址与账号
 | carol | `acme/dba` | `dba` | 同 bob 的只读账号，外加 `dba-admin`（30 分钟 JIT）MySQL 账号；可查看所有连接配置（不含密码） |
 | eve | （无） | — | 被 Vault 拒绝（`bound_claims` 要求 `acme/*` 群组） |
 
-密码在 `jq . .secrets/gitlab-users.json`。
+密码在 `jq . .secrets/gitlab-users.json`。GitLab 对所有人（含管理员）强制两步验证，引导时已为 root 和演示用户登记 TOTP，种子在 `.secrets/gitlab-totp.json`：浏览器登录时用 `make otp AS=bob` 取当前验证码，`make login` 和 `verify.sh` 会自动计算。同一用户 30 秒内只能用一次验证码，所以脚本连续登录同一用户时会等到下一个窗口。管理员进入 Admin Area 前要重新认证（Admin Mode），管理 API 只认带 `admin_mode` scope 的 PAT。
 
 ## 常用操作
 
@@ -67,7 +67,7 @@ eval "$(make -s login AS=bob)"
 vault read database/creds/readonly          # 拿到一个临时 MySQL 账号
 make db-users                               # 查看当前存在的 MySQL 账号
 
-# 浏览器里登录：Vault UI → OIDC → Sign in with GitLab
+# 浏览器里登录：Vault UI → OIDC → Sign in with GitLab（验证码：make otp AS=bob）
 # CLI：vault login -method=oidc role=gitlab （回调 http://localhost:8250/oidc/callback）
 ```
 
@@ -125,7 +125,8 @@ make clean             # 删除集群和全部生成的密钥/状态
 
 ## `make verify` 检查了什么
 
-- **身份**：alice/bob/carol 的 OIDC 登录分别映射到正确的策略；eve 被拒绝。
+- **GitLab 登录**：对所有人（含管理员）强制两步验证、无宽限期，Admin Mode 已开启；root 和演示用户都已登记 2FA；不带 `admin_mode` scope 的 root PAT 调不了管理 API；密码正确但验证码错误时 GitLab 拒绝登录。
+- **身份**：alice/bob/carol 的 OIDC 登录分别映射到正确的策略；eve 能通过 GitLab 登录，但被 Vault 拒绝。
 - **最小权限**：alice 不能写策略、不能读密钥、不能关闭审计；bob 拿不到 `app-rw`/`dba-admin`；carol 读不了 KV。
 - **动态凭证**：bob 的 readonly 账号能 `SELECT`、不能 `INSERT`；撤销 lease 后账号立即从 MySQL 消失；carol 的 `dba-admin` 有效期为 30 分钟。
 - **应用**：两个 Pod 使用各自独立的 MySQL 账号；跨站 POST 被拒（CSRF）。
@@ -142,7 +143,7 @@ make clean             # 删除集群和全部生成的密钥/状态
 
 | 实践 | 本仓库的做法 |
 | --- | --- |
-| 集中身份、无共享账号 | GitLab OIDC + 外部群组，Vault 中无 userpass；root token 用完即撤销 |
+| 集中身份、无共享账号 | GitLab OIDC + 外部群组，Vault 中无 userpass；GitLab 强制两步验证并开启 Admin Mode；root token 用完即撤销 |
 | 最小权限 / JIT | 按群组划分策略；DB 账号短期有效、限制连接数；`dba-admin` 30 分钟 |
 | 职责分离 | 提 MR 的人不能合并；只有受保护的 `main` 能拿到写权限 Vault 角色；apply 需要 Maintainer 手动触发 |
 | 无静态凭证 | CI 用 `id_tokens`；应用用 aud 绑定的 10 分钟投射 SA token；各存储 `vault` 账号的密码已被 Vault 轮换，没有人知道；Kafka 用 10 分钟客户端证书 |

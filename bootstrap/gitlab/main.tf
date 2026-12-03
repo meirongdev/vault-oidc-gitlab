@@ -27,6 +27,16 @@ resource "gitlab_application_settings" "this" {
   default_snippet_visibility   = "private"
   restricted_visibility_levels = ["public"]
   usage_ping_enabled           = false
+
+  # Everyone signs in with a second factor, immediately (no grace period).
+  # scripts/gitlab-bootstrap.sh enrolls the demo users and root with TOTP.
+  # Personal access tokens, CI job tokens and session cookies do not ask for it.
+  require_two_factor_authentication       = true
+  two_factor_grace_period                 = 0
+  require_admin_two_factor_authentication = true
+  # Admin Mode: an administrator's session is a regular user's until they
+  # re-authenticate for admin actions; admin PATs need the admin_mode scope.
+  admin_mode = true
 }
 
 # ---------------------------------------------------------------- groups
