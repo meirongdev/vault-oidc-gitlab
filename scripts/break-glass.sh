@@ -7,6 +7,9 @@
 # In real life each key holder submits their own share from their own machine
 # (vault operator generate-root -nonce=...); this script plays all holders.
 # Keys and the encoded token travel over stdin, never as process arguments.
+# Known gap: the one-time password is passed to `vault operator generate-root`
+# as -otp=... (visible in the process list while it runs); see the design
+# doc's hardening table.
 source "$(dirname "$0")/lib.sh"
 require curl jq vault
 

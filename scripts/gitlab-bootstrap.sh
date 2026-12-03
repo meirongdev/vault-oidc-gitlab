@@ -10,10 +10,7 @@ mkdir -p "$SECRETS_DIR/tfstate"
 # Initial passwords for the demo users (only ever stored in .secrets/).
 users_file="$SECRETS_DIR/gitlab-users.json"
 if [ ! -s "$users_file" ]; then
-  jq -n \
-    --arg alice "$(rand 20)" --arg bob "$(rand 20)" \
-    --arg carol "$(rand 20)" --arg eve "$(rand 20)" \
-    '{alice: $alice, bob: $bob, carol: $carol, eve: $eve}' >"$users_file"
+  rand_json 20 "" alice bob carol eve >"$users_file"
 fi
 
 # main is protected only after the initial commit exists (see vault-bootstrap.sh).
@@ -42,6 +39,9 @@ if [ ! -f "$marker" ]; then
     app.update!(trusted: true)
     User.where(username: %w[alice bob carol eve]).update_all(password_expires_at: nil)
     puts 'OK'
+  " 2>/dev/null | grep -q OK || die "failed to mark application as trusted"
+  touch "$marker"
+fi
 
 # Two-factor authentication is enforced (bootstrap/gitlab). GitLab has no API to
 # enroll someone, so root and the demo users get a TOTP secret through the Rails
@@ -77,7 +77,4 @@ if [ -n "$pending" ]; then
 fi
 ok "Two-factor authentication enrolled for: $(jq -r 'keys | join(", ")' "$totp_file")"
 
-  " 2>/dev/null | grep -q OK || die "failed to mark application as trusted"
-  touch "$marker"
-fi
 ok "GitLab bootstrap complete (OIDC client_id=$client_id)"

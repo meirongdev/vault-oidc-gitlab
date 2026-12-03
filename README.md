@@ -147,7 +147,7 @@ make clean             # 删除集群和全部生成的密钥/状态
 | 最小权限 / JIT | 按群组划分策略；DB 账号短期有效、限制连接数；`dba-admin` 30 分钟 |
 | 职责分离 | 提 MR 的人不能合并；只有受保护的 `main` 能拿到写权限 Vault 角色；apply 需要 Maintainer 手动触发 |
 | 无静态凭证 | CI 用 `id_tokens`；应用用 aud 绑定的 10 分钟投射 SA token；各存储 `vault` 账号的密码已被 Vault 轮换，没有人知道；Kafka 用 10 分钟客户端证书 |
-| 秘密不落地 | Terraform write-only 参数 + ephemeral 变量（state 中不含 client secret 和 DB 密码）；Agent 写 tmpfs；脚本通过 stdin/fd 传递凭证，不放进 argv |
+| 秘密不落地 | Terraform write-only 参数 + ephemeral 变量（Vault 的 Layer 0 / Layer 1 state 中不含 client secret 和 DB 密码；`bootstrap/gitlab` 的本地 state 含 OIDC client secret 和用户初始密码，存于 `.secrets/`）；Agent 写 tmpfs；脚本通过 stdin/fd/文件传递凭证，不放进 argv（例外：break-glass 解码时的一次性密码，待修） |
 | 左移扫描 | pre-commit（gitleaks、terraform fmt、kubeconform、shellcheck）；CI 中 gitleaks + trivy config；镜像 Trivy 扫描 + SBOM |
 | 供应链 | 第三方 Vault 插件：固定 commit、checksum database 校验、升级依赖消除 CVE、可复现构建、评审过的 sha256 写在仓库里，Vault 按哈希注册 |
 | 加固运行时 | Pod Security `restricted`（GitLab 为 `baseline`）、只读根文件系统、distroless nonroot、NetworkPolicy 默认拒绝 |

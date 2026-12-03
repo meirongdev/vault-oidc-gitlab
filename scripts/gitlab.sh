@@ -5,8 +5,8 @@ require kubectl curl jq
 
 log "Deploying GitLab CE"
 if ! k -n gitlab get secret gitlab-root >/dev/null 2>&1; then
-  k -n gitlab create secret generic gitlab-root \
-    --from-literal=password="$(secret_get_or_create gitlab-root-password 24)"
+  secret_get_or_create gitlab-root-password 24 >/dev/null # from the file, not argv
+  k -n gitlab create secret generic gitlab-root --from-file=password="$SECRETS_DIR/gitlab-root-password"
 fi
 k apply -f "$ROOT_DIR/k8s/gitlab/gitlab.yaml"
 
