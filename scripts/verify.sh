@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # End-to-end verification of the design's guarantees. Exit code != 0 on failure.
-#   VERIFY_ROTATION=1 scripts/verify.sh   # also wait for an app credential rotation (~5 min)
+#   VERIFY_ROTATION=1 scripts/verify.sh   # also wait for credential and Kafka certificate rotation (up to ~11 min)
 source "$(dirname "$0")/lib.sh"
 require curl jq kubectl python3
 
@@ -246,7 +246,7 @@ protect="$(gl_api GET "/projects/$project_id/protected_branches/main" | jq -r '.
 check "main of acme/vault-config: nobody can push directly" is "$protect" 0
 
 if [ "${VERIFY_ROTATION:-0}" = "1" ]; then
-  log "Credential rotation (waiting up to 7 minutes)"
+  log "Credential rotation (waiting up to ~11 minutes)"
   for pod in "${!APP_USERS[@]}"; do break; done
   before="${APP_USERS[$pod]}"
   kafka_before="$(k -n demo-app exec "$pod" -c vault-agent -- cat /vault/secrets/kafka.json)"

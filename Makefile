@@ -56,7 +56,7 @@ preload: ## (optional, after `cluster`) Pull images on the host, load into kind
 # ---- verify and demo
 verify: ## End-to-end checks of every security property
 	$(S)/verify.sh
-verify-rotation: ## verify + wait for an app credential rotation (~6 min)
+verify-rotation: ## verify + wait for credential and Kafka certificate rotation (up to ~11 min)
 	VERIFY_ROTATION=1 $(S)/verify.sh
 demo-mr: ## bob opens an MR, alice reviews, merges and applies (GitLab API)
 	$(S)/demo-mr.sh

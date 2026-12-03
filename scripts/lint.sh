@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Static checks for everything in this repo (no cluster needed):
 #   terraform fmt/validate, kubeconform, shellcheck, gitleaks, trivy config (IaC misconfig).
-# Tools missing on the host run from pinned container images.
+# kubeconform, shellcheck and gitleaks run from pinned container images when
+# missing on the host; trivy always runs in a container; terraform must be installed.
 source "$(dirname "$0")/lib.sh"
 require docker
 cd "$ROOT_DIR" || exit 1
@@ -20,7 +21,7 @@ run() { # run TOOL IMAGE ARGS...  -> host binary if present, else container
 
 log "terraform"
 step "terraform fmt" terraform fmt -check -recursive -diff
-export TF_VAR_vault_url="$VAULT_URL" # vault-config has no default (set by CI)
+export TF_VAR_vault_url="$VAULT_URL" # same value the CI pipeline sets
 # Separate data dirs: never touch the backend state of a real working directory.
 export TF_PLUGIN_CACHE_DIR="$ROOT_DIR/.cache/terraform/plugins"
 mkdir -p "$TF_PLUGIN_CACHE_DIR"

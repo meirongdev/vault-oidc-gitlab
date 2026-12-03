@@ -49,7 +49,7 @@ server:
     enabled: true
     size: 2Gi
   auditStorage:
-    enabled: false # audit goes to stdout (see bootstrap/vault/audit.tf)
+    enabled: false # audit goes to stdout (see bootstrap/vault/main.tf)
   statefulSet:
     securityContext:
       pod:
@@ -65,7 +65,7 @@ server:
   # Third-party plugins (plugins/Dockerfile): an init container copies the
   # binaries into an emptyDir, so Vault keeps running the official image and the
   # plugin directory is read-only for Vault. Registration pins the sha256
-  # (bootstrap/vault/plugins.tf).
+  # (bootstrap/vault/datastores.tf).
   extraInitContainers:
     - name: plugins
       image: vault-plugins:0.1.0

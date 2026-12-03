@@ -28,14 +28,14 @@
 | Docker（Docker Desktop / OrbStack） | 至少给 VM 分配 **12 GB 内存**（GitLab 约 3 GB，数据存储合计约 2.5 GB） |
 | kind, kubectl, helm (v3/v4) | 集群与 Vault/Runner 安装 |
 | terraform ≥ 1.11 | 需要 write-only 参数与 ephemeral 变量 |
-| curl, jq, openssl, nc, python3 | 脚本依赖（python3 只用于计算 GitLab 两步验证码） |
-| 可选：vault CLI、kubeconform、gitleaks、pre-commit | 本机没装 shellcheck/trivy 时，`make lint` 会改用镜像运行 |
+| vault CLI, git, rsync, curl, jq, openssl, nc, python3 | 脚本依赖（python3 只用于计算 GitLab 两步验证码） |
+| 可选：kubeconform、gitleaks、pre-commit | 本机没装 shellcheck/trivy 时，`make lint` 会改用镜像运行 |
 
 ## 快速开始
 
 ```bash
 make up        # 约 15 分钟，大部分时间花在 GitLab 首次启动
-make verify    # 端到端安全检查（36 项）
+make verify    # 端到端安全检查（84 项）
 make demo-mr   # 完整演示变更流程：bob 提 MR → alice 合并并 apply
 make info      # 地址与账号
 ```
@@ -114,7 +114,7 @@ make status            # Pod 状态 + Vault 封印状态
 make unseal            # Vault Pod 重启后解封（Shamir 3 份，门限 2）
 make break-glass       # 用解封密钥法定人数生成临时 root token（会被审计）
 make break-glass-end   # 用完立即撤销
-make verify-rotation   # 额外观察一次 demo-app 凭证轮换（约 6 分钟）
+make verify-rotation   # 额外观察一次 demo-app 凭证轮换（最长约 11 分钟，要等 Kafka 旧证书过期）
 make mr-sync TITLE=... FILES=...   # 把仓库里的 vault-config 文件作为 MR 提给 acme/vault-config
 make plugins           # 构建 ClickHouse 插件镜像，核对 sha256，扫描并加载进 kind
 make lint              # terraform fmt/validate、kubeconform、shellcheck、gitleaks、trivy config
@@ -135,7 +135,7 @@ make clean             # 删除集群和全部生成的密钥/状态
 - **ClickHouse**：插件 sha256 与 `plugins/SHA256SUMS` 一致；`analytics-ro` 能 `SELECT`、不能 `INSERT`、读不了 `system.users`；动态用户带 `VALID UNTIL`；撤销后被删除；`session_log` 记录了登录。
 - **Kafka**：demo-app 证书有效期不超过 10 分钟；bob 签不了 demo-app 证书；demo-app 签不了 `CN=kafka-broker`，也用不了 broker 角色；`CN=demo-app` 能看到自己的 topic，但不能建 topic、不能列 ACL；自签的 `CN=kafka-acl-admin` 和过期证书都被拒；demo-app 的 ACL 只有 Terraform 管理的 `demo.` 前缀。
 - **凭证卫生**：初始 root token 已撤销；MySQL、Redis 引导密码 Secret 已删除，`.secrets/` 里没有引导密码副本；MySQL root 不能经网络登录；Layer 0 state 不含私钥和存储密码；Layer 1 state 不含 Kafka 私钥。
-- **网络**：其他命名空间访问 MySQL、Redis、Couchbase、ClickHouse、Kafka 都被拦截（同时用 Vault 做对照，证明探测 Pod 本身是正常的）。
+- **网络**：从 default 命名空间访问 MySQL、Redis、Couchbase、ClickHouse、Kafka 都被拦截（同时用 Vault 做对照，证明探测 Pod 本身是正常的）。Kafka 另外放行 gitlab-runner 命名空间（CI 里的 Kafka provider）。
 - **审计**：审计日志记录了 GitLab 用户名和 CI `pipeline_id`，且不含明文 DB 密码（HMAC）。
 - **GitOps**：`main` 禁止直接推送，并且有成功的 plan。
 
@@ -145,12 +145,12 @@ make clean             # 删除集群和全部生成的密钥/状态
 | --- | --- |
 | 集中身份、无共享账号 | GitLab OIDC + 外部群组，Vault 中无 userpass；GitLab 强制两步验证并开启 Admin Mode；root token 用完即撤销 |
 | 最小权限 / JIT | 按群组划分策略；DB 账号短期有效、限制连接数；`dba-admin` 30 分钟 |
-| 职责分离 | 提 MR 的人不能合并；只有受保护的 `main` 能拿到写权限 Vault 角色；apply 需要 Maintainer 手动触发 |
+| 职责分离 | 只有 vault-admins（Maintainer）能合并，Developer 提的 MR 自己合不了（CE 无法阻止 Maintainer 合并自己的 MR，见「与生产环境的差距」）；只有受保护的 `main` 能拿到写权限 Vault 角色；apply 需要 Maintainer 手动触发 |
 | 无静态凭证 | CI 用 `id_tokens`；应用用 aud 绑定的 10 分钟投射 SA token；各存储 `vault` 账号的密码已被 Vault 轮换，没有人知道；Kafka 用 10 分钟客户端证书 |
 | 秘密不落地 | Terraform write-only 参数 + ephemeral 变量（Vault 的 Layer 0 / Layer 1 state 中不含 client secret 和 DB 密码；`bootstrap/gitlab` 的本地 state 含 OIDC client secret 和用户初始密码，存于 `.secrets/`）；Agent 写 tmpfs；脚本通过 stdin/fd/文件传递凭证，不放进 argv（例外：break-glass 解码时的一次性密码，待修） |
 | 左移扫描 | pre-commit（gitleaks、terraform fmt、kubeconform、shellcheck）；CI 中 gitleaks + trivy config；镜像 Trivy 扫描 + SBOM |
 | 供应链 | 第三方 Vault 插件：固定 commit、checksum database 校验、升级依赖消除 CVE、可复现构建、评审过的 sha256 写在仓库里，Vault 按哈希注册 |
-| 加固运行时 | Pod Security `restricted`（GitLab 为 `baseline`）、只读根文件系统、distroless nonroot、NetworkPolicy 默认拒绝 |
+| 加固运行时 | Pod Security `restricted`（GitLab 为 `baseline`）、只读根文件系统、distroless nonroot、数据存储和 demo-app 的 NetworkPolicy 白名单（Vault、GitLab、Runner 命名空间未加限制） |
 | 可审计 | Vault 审计日志输出到 stdout，带 GitLab 用户名和流水线元数据；所有变更都对应一个 MR |
 | 应急 | 法定人数 break-glass，有对应的清理步骤 |
 
@@ -191,4 +191,4 @@ scripts/         每一步的脚本；lib.sh 为公共函数
 - **CI 的 plan 报 403**：通常是 Layer 0 的 CI 策略需要更新：`make break-glass && make vault-layer0 && make break-glass-end`。
 - **Redis 重启后第一次申请凭证返回 `EOF`**：插件连接池里还是旧连接，下一次请求会重连。Vault Agent 会自动重试。
 - **ClickHouse 报 `MEMORY_LIMIT_EXCEEDED`**：空闲时 RSS 约 0.5 GB（包括二进制本身映射的内存），容器上限是 1.5 GiB；指标类系统日志表已关闭。
-- **宿主机上跑 Layer 1 Terraform（break-glass）**：Kafka 只能经 port-forward 访问，`scripts/vault-bootstrap.sh` 里的 `kafka_port_forward` 就是做这个的。
+- **宿主机上跑 Layer 1 Terraform（break-glass）**：Kafka 只能经 port-forward 访问，`scripts/lib.sh` 里的 `kafka_port_forward` 就是做这个的（`scripts/vault-bootstrap.sh` 调用它）。

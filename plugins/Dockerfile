@@ -11,7 +11,7 @@
 #  - The build is reproducible (pinned toolchain, -trimpath, no cgo, cross-compiled
 #    on the build platform), so plugins/SHA256SUMS holds the reviewed hash per
 #    architecture. scripts/plugins.sh fails if a fresh build differs from it, and
-#    that same hash is what Vault registers (bootstrap/vault/plugins.tf): Vault
+#    that same hash is what Vault registers (bootstrap/vault/datastores.tf): Vault
 #    refuses to run a binary whose hash does not match.
 #  - The image is scanned (Trivy + SBOM, scripts/scan-image.sh).
 #  - Vault itself keeps running the official image; an init container copies the
