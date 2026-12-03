@@ -32,8 +32,11 @@ resource "gitlab_application_settings" "this" {
   # Everyone signs in with a second factor, immediately (no grace period).
   # scripts/gitlab-bootstrap.sh enrolls the demo users and root with TOTP.
   # Personal access tokens, CI job tokens and session cookies do not ask for it.
-  require_two_factor_authentication       = true
-  two_factor_grace_period                 = 0
+  # require_two_factor_authentication and two_factor_grace_period = 0 are set
+  # by gitlab-bootstrap.sh through the API: when Terraform creates this
+  # resource, the provider leaves out attributes set to 0, and GitLab refuses
+  # to require 2FA without two_factor_grace_period (HTTP 400 on a fresh
+  # instance; this resource does not support import). make verify checks both.
   require_admin_two_factor_authentication = true
   # Admin Mode: an administrator's session is a regular user's until they
   # re-authenticate for admin actions; admin PATs need the admin_mode scope.

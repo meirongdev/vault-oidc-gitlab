@@ -369,7 +369,7 @@ MR 流水线运行的是提交者可以修改的代码，所以只拿只读角�
 
 ## 实施中的关键调整
 
-落地时有 30 处与初稿不同或需要补充（第 11–22 处来自扩展组件，第 23–26 处来自 GitLab 两步验证与 Admin Mode，后 4 处来自 GitLab 加固），最重要的是把 Vault 配置拆成两层：Layer 0 只能用 root / break-glass 修改，Layer 1 走 MR 流水线。
+落地时有 32 处与初稿不同或需要补充（第 11–22 处来自扩展组件，第 23–26 处来自 GitLab 两步验证与 Admin Mode，第 27–30 处来自 GitLab 加固，后 2 处是 2026-12-03 从零重建时发现的），最重要的是把 Vault 配置拆成两层：Layer 0 只能用 root / break-glass 修改，Layer 1 走 MR 流水线。
 
 | 发现 | 影响 | 处理 |
 | --- | --- | --- |
@@ -403,6 +403,8 @@ MR 流水线运行的是提交者可以修改的代码，所以只拿只读角�
 | 宿主机经 NodePort 访问 Vault 时，来源地址被 SNAT 成节点网桥地址 `10.244.0.1` | `token_bound_cidrs = 10.244.0.0/16` 挡不住从笔记本重放的 CI JWT | CIDR 列表覆盖 Pod 网段 `10.244.0.0/24` 但去掉 `.1`（7 个前缀）；从宿主机登录返回 `permission denied`，同样的请求从 Pod 发出则进入 JWT 校验。生产上要确认负载均衡保留来源地址 |
 | `identity/entity/id/*` 的 update 不只能改 `disabled`，还能写实体的 `policies` | vault-operator 能给自己的实体加任意策略（包括 `vault-config-apply`），绕过 MR | 该路径加 `allowed_parameters = { "disabled" = [] }`；计划策略检查拒绝没有这个限制的写权限；`make verify` 检查 alice 给自己加策略返回 403 |
 | `vault-config` 里 `for_each` 的键从 `acme/<x>` 改成 `access/vault/<x>` | Terraform 删除并重建 Vault 群组，群组 ID 变化 | 演示环境接受；生产迁移用 `moved` 块保留群组（见「迁移步骤」） |
+| provider 创建 `gitlab_application_settings` 时不发送值为 0 的属性，而 GitLab 要求开启强制 2FA 的请求里同时带上 `two_factor_grace_period`；这个资源也不支持 import | 从零 `make up` 在第 3 步失败（HTTP 400）。两步验证是在运行中的环境上迁移上去的，走的是更新路径，所以一直没暴露 | 这两项改由 `gitlab-bootstrap.sh` 经 API 设置，其余实例设置仍由 Terraform 管理；`make verify` 检查这两项 |
+| 首次安装时 `helm install` 返回时 StatefulSet 还没建出 `vault-0`，`kubectl wait` 对不存在的 Pod 立即报错 | 从零 `make up` 在第 6 步失败（`pods "vault-0" not found`）；以前的全新构建能过，推测是那时 Pod 建得够快（与时序有关） | `vault.sh` 先等 `vault-0` 出现，再等它 Running |
 
 ## 威胁模型与安全加固
 

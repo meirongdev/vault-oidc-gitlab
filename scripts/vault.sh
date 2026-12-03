@@ -23,6 +23,9 @@ if [ -n "$pod_rev" ] && [ "$pod_rev" != "$update_rev" ]; then
   log "Vault pod spec changed; restarting vault-0 (it will need unsealing)"
   k -n vault delete pod vault-0 --wait=true >/dev/null
 fi
+# On a first install helm returns before the StatefulSet has created vault-0,
+# and `kubectl wait` fails at once on a pod that does not exist yet.
+wait_for "pod vault-0 created" 120 k -n vault get pod vault-0
 k -n vault wait --for=jsonpath='{.status.phase}'=Running pod/vault-0 --timeout=300s
 wait_for "Vault API reachable at $VAULT_URL" 180 curl -fsS "$VAULT_URL/v1/sys/seal-status"
 

@@ -29,6 +29,16 @@ TF_VAR_protect_main="$protect_main" \
 
 client_id="$(terraform -chdir="$TF_DIR" output -raw oidc_client_id)"
 
+# Two-factor authentication for everyone, with no grace period. Set here, not in
+# Terraform: on create the provider leaves out two_factor_grace_period = 0, and
+# GitLab refuses to require 2FA without it (bootstrap/gitlab/main.tf).
+if ! gl_api GET /application/settings |
+  jq -e '.require_two_factor_authentication and .two_factor_grace_period == 0' >/dev/null; then
+  gl_api PUT /application/settings --data require_two_factor_authentication=true \
+    --data two_factor_grace_period=0 >/dev/null
+fi
+ok "Two-factor authentication required for everyone, no grace period"
+
 # root became an Owner of access/ by creating it, and would inherit every
 # authorization group (Vault admin included) through the OIDC groups claim.
 # Terraform made the blocked account access-owner its Owner; root now leaves.

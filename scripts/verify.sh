@@ -4,11 +4,12 @@
 source "$(dirname "$0")/lib.sh"
 require curl jq kubectl python3
 
-PASS=0 FAIL=0
+PASS=0 FAIL=0 SKIP=0
 check() { # check "description" cmd...
   local desc="$1"; shift
   if "$@" >/dev/null 2>&1; then ok "$desc"; PASS=$((PASS + 1)); else warn "FAIL: $desc"; FAIL=$((FAIL + 1)); fi
 }
+skip() { warn "SKIP: $1"; SKIP=$((SKIP + 1)); } # skip "description (why)": nothing to check yet
 status() { # status TOKEN METHOD PATH -> HTTP code
   curl -s -o /dev/null -w '%{http_code}' -X "$2" -H "X-Vault-Token: $1" "$VAULT_URL/v1/$3" ${4:+--data "$4"}
 }
@@ -150,9 +151,11 @@ check "carol gets a 30-minute dba-admin account" is "$(jq -r .lease_duration <<<
 status "${TOKEN[carol]}" PUT "sys/leases/revoke/$(jq -r .lease_id <<<"$dba")" >/dev/null
 
 log "demo-app"
+# The Service picks a pod at random per connection: ask until both have answered.
 declare -A APP_USERS
-for _ in 1 2 3 4 5 6; do
+for _ in $(seq 1 40); do
   w="$(curl -fsS "$APP_URL/api/whoami")" && APP_USERS[$(jq -r .pod <<<"$w")]="$(jq -r .db_user <<<"$w")"
+  [ "${#APP_USERS[@]}" -lt 2 ] || break
 done
 check "two pods answer" is "${#APP_USERS[@]}" 2
 check "each pod has its own MySQL account" is "$(printf '%s\n' "${APP_USERS[@]}" | sort -u | wc -l | tr -d ' ')" 2
@@ -162,9 +165,10 @@ check "cross-site POST is rejected (CSRF)" is "$(curl -s -o /dev/null -w '%{http
 
 log "Data stores: one identity per pod and store"
 declare -A SEEN
-for _ in 1 2 3 4 5 6; do
+for _ in $(seq 1 40); do
   w="$(curl -fsS "$APP_URL/api/whoami")" || continue
   SEEN[$(jq -r .pod <<<"$w")]="$w"
+  [ "${#SEEN[@]}" -lt 2 ] || break
 done
 for store in redis couchbase clickhouse; do
   users="$(for w in "${SEEN[@]}"; do jq -r ".stores.$store.user" <<<"$w"; done | sort -u | grep -vc null || true)"
@@ -282,13 +286,24 @@ runners="$(for r in $(gl_api GET "/runners/all?per_page=50" | jq -r '.[].id'); d
 protected_runner="$(jq -r '.[] | select(.tag_list == ["kind-protected"]) | .id' <<<"$runners")"
 check "the kind-protected runner takes jobs of protected branches only, tagged jobs only" \
   is "$(jq -c '[.[] | select(.id == '"${protected_runner:-0}"') | .access_level, .run_untagged]' <<<"$runners")" '["ref_protected",false]'
-latest() { gl_api GET "/projects/$project_id/pipelines?$1&status=success&per_page=1" | jq -r '.[0].id'; }
-runners_of() { gl_api GET "/projects/$project_id/pipelines/$1/jobs?per_page=50" | jq -r '[.[].runner.id] | unique | map(tostring) | join(",")'; }
-check "main pipeline jobs ran on the protected runner only" is "$(runners_of "$(latest ref=main)")" "$protected_runner"
-mr_runners="$(runners_of "$(latest source=merge_request_event)")"
-check "MR pipeline jobs never ran on the protected runner" fails grep -qw "$protected_runner" <<<"$mr_runners"
+# Latest pipeline of a kind, whatever its status: right after `make up` the
+# first main pipeline waits on its manual apply job and there is no MR yet.
+latest() { gl_api GET "/projects/$project_id/pipelines?$1&per_page=1" | jq -r '.[0].id // empty'; }
+jobs_of() { gl_api GET "/projects/$project_id/pipelines/$1/jobs?per_page=50"; }
+runners_of() { jobs_of "$1" | jq -r '[.[] | .runner.id // empty] | unique | map(tostring) | join(",")'; } # jobs that ran
+main_pipeline="$(latest ref=main)"
+policy_done() { jobs_of "$main_pipeline" | jq -e '.[] | select(.name == "policy") | .status | IN("success", "failed", "canceled", "skipped")'; }
+start=$SECONDS
+until policy_done >/dev/null 2>&1 || [ $((SECONDS - start)) -gt 180 ]; do sleep 5; done
+check "main pipeline jobs ran on the protected runner only" is "$(runners_of "$main_pipeline")" "$protected_runner"
 check "the plan of main passed the policy check before apply" \
-  is "$(gl_api GET "/projects/$project_id/pipelines/$(latest ref=main)/jobs?per_page=50" | jq -r '.[] | select(.name == "policy") | .status')" success
+  is "$(jobs_of "$main_pipeline" | jq -r '.[] | select(.name == "policy") | .status')" success
+mr_pipeline="$(latest source=merge_request_event)"
+if [ -n "$mr_pipeline" ]; then
+  check "MR pipeline jobs never ran on the protected runner" fails grep -qw "$protected_runner" <<<"$(runners_of "$mr_pipeline")"
+else
+  skip "MR pipeline jobs never ran on the protected runner (no MR pipeline yet; make demo-mr creates one)"
+fi
 # CI roles accept only the runners' pod range: a job's ID token replayed from
 # outside the cluster is refused before it is even looked at.
 ci_login='{"role":"vault-config-plan","jwt":"x.y.z"}'
@@ -387,4 +402,5 @@ gl_api DELETE "/personal_access_tokens/$(jq -r .id <<<"$alice_pat")" >/dev/null
 
 for u in alice bob carol; do curl -s -o /dev/null -X POST -H "X-Vault-Token: ${TOKEN[$u]}" "$VAULT_URL/v1/auth/token/revoke-self"; done
 echo
-if [ "$FAIL" -eq 0 ]; then ok "All $PASS checks passed"; else die "$FAIL of $((PASS + FAIL)) checks failed"; fi
+skipped="$([ "$SKIP" -eq 0 ] || echo " ($SKIP skipped)")"
+if [ "$FAIL" -eq 0 ]; then ok "All $PASS checks passed$skipped"; else die "$FAIL of $((PASS + FAIL)) checks failed$skipped"; fi
