@@ -473,7 +473,7 @@ GitLab 在 Vault 的可信计算基里：谁能让 GitLab 替他签发 ID token 
 | 部分 | 设计 | 原因 |
 | --- | --- | --- |
 | 方法与强制规则 | Layer 0（`bootstrap/vault/mfa.tf`）：一个 TOTP 方法（30 秒、6 位、SHA1，常见认证器都支持；`skew = 1` 容忍前后一个周期的码；`max_validation_attempts = 5`，是限速不是锁定，见实测 5）；一条 login enforcement `people-oidc`，按 mount accessor 只作用于 `auth/oidc` | apply 策略没有 `identity/mfa/*`，也不能启用或禁用 auth 挂载点，流水线改不了、删不掉，也不能另起一个不受强制的 OIDC 挂载点；按挂载点生效，apply 新建的 OIDC 角色同样要过 MFA；流水线和 Pod 走 `auth/gitlab-ci`、`auth/kubernetes`，不受影响 |
-| 实体 | 由 Vault 自己建：某人第一次尝试登录时，Vault 在要求 MFA 之前就按 GitLab 签名的 `sub` 建好实体和别名（实测 1）。只有引导和 break-glass 时由 root 预建 | 别名是"GitLab 用户 → Vault 实体"的绑定，谁能建别名谁就能改绑定：管理员给一个还没登录过的 dba 新人的 GitLab ID 预建别名、挂到自己的实体上，新人登录后外部组成员关系按新人的 claim 刷新到这个实体，管理员手上的 token 立刻带上 dba 策略（身份策略在请求时计算）。所以 vault-operator 不给 `identity/entity`、`identity/entity-alias` 的写权限 |
+| 实体 | 由 Vault 自己建：某人第一次尝试登录时，Vault 在要求 MFA 之前就按 GitLab 签名的 `sub` 建好实体和别名（实测 1）。只有引导和 break-glass 时由 root 预建 | 登记用不到实体和别名的写权限，所以 vault-operator 不给 `identity/entity`、`identity/entity-alias` 的写权限。别名是「GitLab 用户 → Vault 实体」的绑定，写权限能改绑定：更新别名的 `canonical_id`，就能把一个人从被一键封禁禁用的实体搬到一个新建、启用的实体上，撤掉封禁在 Vault 这一半的效果，按实体追踪的审计历史也断了（实测 7）。把新人的 GitLab ID 挂到自己的实体上则做不到：一个实体在同一挂载点只能有一个别名（实测 6） |
 | 登记 | `make vault-mfa-enroll AS=<user>`，由 vault-admins 执行，用 `admin-generate` 生成种子交给本人。没有实体的人：先让本人登录一次（停在 MFA 这一步），再登记 | 种子只在 Vault 和本人手里，GitLab 不知道；新人加进授权组后还要 Vault 管理员登记才能登录，等于多一道审批 |
 | 重置（换手机、丢手机、种子可能泄露） | `make vault-mfa-enroll AS=<user> REENROLL=1`：先 `admin-destroy` 再生成 | 对已有种子的实体，`admin-generate` 不覆盖，只返回警告（实测 3），所以重置必须显式 destroy，审计里能看到 |
 | 权限 | vault-operator 增加 `identity/mfa/method/totp/admin-generate`、`admin-destroy` 的 update，列为 conftest 的复核例外；实体写权限仍只允许 `disabled` | 能登记、能重置，但不能改身份绑定，也不能给任何实体加策略 |
@@ -487,6 +487,8 @@ GitLab 在 Vault 的可信计算基里：谁能让 GitLab 替他签发 ID token 
 3. 对已有种子的实体再 `admin-generate`：不覆盖，返回 `warnings: ["Entity already has a secret for MFA method"]`，没有新种子。
 4. 同一个验证码只能用一次：第二次使用被拒，报错只是 `failed to validate TOTP passcode`，没说明是重用。对照组：上一个周期的码第一次使用时被接受（`skew = 1` 生效），所以第二次被拒确实是因为重用。
 5. `max_validation_attempts` 是限速，不是锁定。对同一个 MFA 请求几秒内连错 5 次，第 6 次起连正确的码也被拒（`maximum TOTP validation attempts 6 exceeded the allowed attempts 5. Please try again in 30s`），100 秒后正确的码照样通过；成功一次计数清零。每次都重新登录时，尝试之间隔着 GitLab 的 30 秒窗口，计数攒不起来：连错 5 次后正确的码直接通过。同一个 `mfa_request_id` 可以反复提交，失败不会作废它。所以输错不会把人锁住，也不需要 `REENROLL` 解锁。
+6. 一个实体在同一个挂载点上只能有一个别名：给已有 OIDC 别名的实体再加一个 OIDC 别名，返回 `alias already exists for requested entity and mount accessor`。
+7. 别名可以搬家：把挂在已禁用实体上的别名的 `canonical_id` 改成另一个新建的实体，返回 200，别名随即挂到新实体上；Vault 登录时按别名（挂载点 + `sub`）找实体，这个人之后的登录就会落在新实体上（测试用的是两个假实体和一个假 ID，没有走真实登录，测完删除）。
 
 **局限**
 
