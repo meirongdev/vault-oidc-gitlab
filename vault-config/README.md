@@ -5,7 +5,7 @@ merge requests**; nobody holds a Vault token that can change this configuration.
 
 | File | What it controls |
 | --- | --- |
-| `teams.tf` | GitLab group → Vault policies (external groups + aliases) |
+| `teams.tf` | GitLab authorization group (`access/vault/*`) → Vault policies (external groups + aliases) |
 | `policies/*.hcl` | One policy per role: `vault-operator`, `dba`, `app-developer`, `demo-app` |
 | `auth.tf` | OIDC login role for people, Kubernetes role for demo-app |
 | `database.tf` | Dynamic MySQL roles (`app-rw`, `readonly`, `dba-admin`) and their TTLs |
@@ -13,6 +13,7 @@ merge requests**; nobody holds a Vault token that can change this configuration.
 | `couchbase.tf` | Dynamic Couchbase users (`couchbase-app`: `bucket_full_access[demo]`) |
 | `clickhouse.tf` | Dynamic ClickHouse users (`clickhouse-app`, `analytics-ro`) that get DBA-defined roles |
 | `kafka.tf` | Kafka client certificate roles (CN = principal), topics and ACLs |
+| `policy/*.rego` | Plan check run by the pipeline (conftest): blocks plans that widen access, lists access changes for review |
 
 Not in here (layer 0, changed only via break-glass): audit devices, auth method
 configuration (GitLab as IdP), the pipeline's own JWT roles and policies, the data
@@ -36,14 +37,28 @@ were root changes (see the design doc, "威胁模型与安全加固").
 
 ## Workflow
 
-1. Branch, change, open an MR. Anyone in `acme/vault-admins`, `acme/dba` or
-   `acme/app-team` can propose changes.
-2. The MR pipeline runs `fmt`/`validate`, gitleaks, trivy and a **read-only**
-   `terraform plan` (Vault role `vault-config-plan`). The plan summary appears in
-   the MR widget; the full plan is in the job log.
-3. A member of `acme/vault-admins` reviews and merges (pipeline must pass).
+1. Branch, change, open an MR. Project members (Developer or above) can
+   propose changes. Project membership is granted directly on this project and
+   is separate from the Vault authorization groups under `access/vault/`.
+2. The MR pipeline runs `fmt`/`validate`, gitleaks, trivy, a **read-only**
+   `terraform plan` (Vault role `vault-config-plan`) and the `policy` check
+   (conftest on the plan JSON). The plan summary appears in the MR widget; the
+   full plan and the policy warnings are in the job logs. `policy` fails on
+   `path "*"`, sudo or writes on `sys/` `identity/` `auth/` outside the reviewed
+   exceptions in `policy/vault.rego`, Kubernetes roles for the runner, GitLab or
+   Vault namespaces, and people mapped from groups outside `access/vault/`. It is
+   a review aid, not a boundary: an MR can change `policy/` too, so read those
+   changes like policy changes.
+3. A Maintainer of this project (the Vault admins) reviews and merges
+   (pipeline must pass).
 4. On `main`, review the plan once more and press **apply** (manual job, Vault
    role `vault-config-apply`, bound to the protected branch).
+
+MR and branch jobs run on the runner tagged `kind` (namespace `gitlab-runner`);
+jobs of the protected `main` run on the protected runner tagged `kind-protected`
+(namespace `gitlab-runner-protected`), which GitLab only hands jobs of protected
+branches. Both CI roles only accept logins from the cluster's pod range, so a
+job's ID token replayed from elsewhere is refused.
 
 ## Secrets
 

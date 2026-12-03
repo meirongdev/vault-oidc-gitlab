@@ -1,6 +1,8 @@
 # Vault × GitLab OIDC × MySQL 动态凭据 — kind 本地环境设计文档
 
 > 归档自 Claude Docs（https://claude.ai/artifact/9b1s8miHJ1RyfnakwcfNrM），2026-12-03 导出。线上版本可能继续更新，本文件是提交时的快照。
+>
+> 例外：导出后在本地直接修改了以下内容，尚未合回线上：「统一授权组树」相关内容（目标、DevSecOps 原则表、身份与权限模型、团队协作日常流程、实施中的关键调整第 3 行、威胁模型与安全加固、验证方案末尾）；分支 `feat/gitlab-hardening` 新增的「GitLab 权限分级」「Jenkins 接入（设计）」「身份提供方演进」「业界参考」四节，以及总体架构、部署与引导流程、迁移步骤、关键调整（后 4 行）、加固表、验证方案的更新。下次导出前，先把这些修改合回线上版本。
 
 ## 背景与目标
 
@@ -8,8 +10,8 @@
 
 **目标**
 
-1. **统一身份**：Vault 不再分发 root token 或本地用户名密码，所有人通过 GitLab OIDC 登录；GitLab 组成员关系即 Vault 权限，入职/离职只改 GitLab。
-2. **协作维护**：按职责拆成三类角色（Vault 管理员、DBA、应用开发），Vault 配置以 Terraform 形式放在 GitLab 项目 `acme/vault-config`（本仓库只存种子），任何组成员都能提 MR，vault-admins 评审合并后由流水线以短期 JWT 身份 apply；人员的 OIDC token 对配置只读，审计日志记录到个人和 pipeline_id。
+1. **统一身份**：Vault 不再分发 root token 或本地用户名密码，所有人通过 GitLab OIDC 登录；GitLab 专用授权组 `access/vault/*` 的成员关系即 Vault 权限（与 Argo CD 共用同一棵授权组树），入职/离职只改 GitLab。
+2. **协作维护**：按职责拆成三类角色（Vault 管理员、DBA、应用开发），Vault 配置以 Terraform 形式放在 GitLab 项目 `acme/vault-config`（本仓库只存种子），该项目的成员都能提 MR，vault-admins（另被授予该项目的 Maintainer）评审合并后由流水线以短期 JWT 身份 apply；人员的 OIDC token 对配置只读，审计日志记录到个人和 pipeline_id。
 3. **动态数据库凭据**：示例应用每次拿到的 MySQL 账号都是 Vault 临时创建的，带 TTL；到期 Vault 执行 `DROP USER`，泄露窗口以分钟计。
 4. **一键复现**：`make up` 从零拉起全部组件，`make down` 清理。
 
@@ -21,13 +23,13 @@
 
 | 实践 | 本 demo 的落地 |
 | --- | --- |
-| 身份集中 / SSO | 人员一律经 GitLab OIDC 登录 Vault；GitLab 组即权限，移出组或封禁账号即失去访问；GitLab 对所有人（含管理员）强制两步验证、无宽限期，管理操作需在 Admin Mode 下重新认证 |
+| 身份集中 / SSO | 人员一律经 GitLab OIDC 登录 Vault；GitLab 授权组（`access/vault/*`，与代码协作组分开）即权限，移出组或封禁账号即失去访问；GitLab 对所有人（含管理员）强制两步验证、无宽限期，管理操作需在 Admin Mode 下重新认证 |
 | 最小权限 / 职责分离 | 3 个人员角色、2 个 CI 角色、2 个工作负载角色（demo-app、Kafka broker），各自独立 policy；人员不能直接改策略和认证配置 |
 | 短期凭据 | MySQL 动态账号 TTL 1 分钟（最长 5 分钟）；人员 token 1h；CI token 15 分钟；Pod SA token 10 分钟且绑定 audience `vault` |
 | CI 无静态密钥 | GitLab CI `id_tokens` 签发 JWT，Vault JWT 角色绑定 `project_path` + 受保护分支 `main`；MR 流水线只拿只读角色 |
 | 配置即代码 + 评审 | Vault 配置是 Terraform，托管在 GitLab 项目 `acme/vault-config`；`main` 受保护只能 MR 合并；state 存 GitLab 托管的 Terraform state（带锁） |
 | 秘密不进 Git / State | 引导用的 OIDC client secret、MySQL 初始密码走 Terraform write-only 参数 + ephemeral 变量；KV 秘密值不归 Terraform 管 |
-| 安全左移 | 流水线：fmt/validate → gitleaks → trivy config → plan；本地 `make lint` / `make scan`（kubeconform、gitleaks、trivy 镜像扫描 + SBOM） |
+| 安全左移 | 流水线：fmt/validate → gitleaks → trivy config → plan → 计划策略检查（conftest）；本地 `make lint` / `make scan`（kubeconform、gitleaks、trivy 镜像扫描 + SBOM） |
 | 根凭据最小化 | Vault root token 引导后立即吊销，应急时用 Shamir 2/3 法定人数 `generate-root`；MySQL `vault` 账号在 `rotate-root` 后无人知道密码；MySQL root 仅限 localhost |
 | 运行时加固 | Pod Security Admission（应用与 MySQL 为 `restricted`）、非 root、只读根文件系统、distroless 镜像、数据存储和 demo-app 的 NetworkPolicy 白名单（Vault、GitLab、Runner 命名空间未加限制） |
 | 可审计 | Vault audit device 输出到 stdout，日志带 GitLab 用户名或 CI pipeline 元数据；MySQL 动态用户名含角色与调用方前缀 |
@@ -35,12 +37,12 @@
 
 ## 总体架构
 
-单节点 kind 集群里跑 9 个命名空间（MySQL 基础部分 5 个：gitlab、gitlab-runner、vault、mysql、demo-app；扩展组件另加 redis、couchbase、clickhouse、kafka）；宿主机只通过 3 个绑定在 127.0.0.1 的端口访问，GitLab 与 Vault 在集群内外使用同一个 URL，保证 OIDC issuer 一致。
+单节点 kind 集群里跑 10 个命名空间（MySQL 基础部分 6 个：gitlab、gitlab-runner、gitlab-runner-protected、vault、mysql、demo-app；扩展组件另加 redis、couchbase、clickhouse、kafka）；宿主机只通过 3 个绑定在 127.0.0.1 的端口访问，GitLab 与 Vault 在集群内外使用同一个 URL，保证 OIDC issuer 一致。
 
 | 组件 | 命名空间 | 部署方式 | 宿主机地址 | PSA 级别 |
 | --- | --- | --- | --- | --- |
 | GitLab CE 19.6.2 | `gitlab` | Omnibus 镜像单 Pod StatefulSet（关闭 Prometheus、Registry、KAS 以节省内存） | http://gitlab.127.0.0.1.nip.io:8929 | baseline |
-| GitLab Runner 19.6.1 | `gitlab-runner` | 官方 Helm chart，Kubernetes executor | — | baseline |
+| GitLab Runner 19.6.1 ×2 | `gitlab-runner`（分支与 MR）、`gitlab-runner-protected`（只接受保护分支） | 官方 Helm chart 装两个 release，Kubernetes executor，作业 Pod 在各自的命名空间 | — | baseline |
 | Vault 2.2.2 | `vault` | 官方 Helm chart 0.35.0，Raft 集成存储，Agent Injector | http://vault.127.0.0.1.nip.io:8200 | restricted |
 | MySQL 8.4.13 | `mysql` | StatefulSet + PVC，root 仅限 localhost | — | restricted |
 | demo-app（Go） | `demo-app` | Deployment ×2，Vault Agent sidecar | http://localhost:8080 | restricted |
@@ -53,7 +55,7 @@
 - 集群内：CoreDNS `rewrite` 把 `gitlab.127.0.0.1.nip.io` 改写到 `gitlab.gitlab.svc`，把 `vault.127.0.0.1.nip.io` 改写到 `vault.vault.svc`，把 `kafka.127.0.0.1.nip.io` 改写到 `kafka.kafka.svc`；Service 端口与宿主机端口相同，所以同一个 URL 两边都通。
 - 这样 Vault 拉取 OIDC discovery、Runner 克隆代码、CI 任务访问 Vault 都用对外的规范地址，JWT 的 `iss` 与 `aud` 无需区分内外。
 
-**所有身份都来自 GitLab，所有数据库账号都由 Vault 临时签发**（架构 · MySQL 基础部分的 5 个命名空间，7 条调用关系；扩展组件见后文）
+**所有身份都来自 GitLab，所有数据库账号都由 Vault 临时签发**（架构 · MySQL 基础部分，两个 Runner 命名空间画成一个节点，7 条调用关系；扩展组件见后文）
 
 ```mermaid
 flowchart TB
@@ -62,7 +64,7 @@ flowchart TB
     gitlab["<b>GitLab CE 19.6</b><br/>ns gitlab · :8929<br/>OIDC 提供方 · Git 仓库<br/>CI · Terraform state"]
     vault["<b>Vault 2.2</b><br/>ns vault · :8200<br/>OIDC / JWT / K8s 认证<br/>database 引擎 · 审计日志"]
     app["<b>demo-app ×2</b><br/>ns demo-app · :8080<br/>Go 应用 + Vault Agent<br/>tmpfs 中的 db.json"]
-    runner["<b>GitLab Runner</b><br/>ns gitlab-runner<br/>作业 Pod 运行 terraform"]
+    runner["<b>GitLab Runner ×2</b><br/>ns gitlab-runner · gitlab-runner-protected<br/>作业 Pod 运行 terraform"]
     mysql["<b>MySQL 8.4</b><br/>ns mysql · :3306<br/>root 仅限 localhost"]
   end
   host -->|"① :8929"| gitlab
@@ -79,7 +81,7 @@ flowchart TB
 1. 宿主机 → GitLab / Vault：人员经 GitLab OIDC 登录 Vault（UI 或 vault login）
 2. Vault → GitLab：OIDC discovery、换 ID token、userinfo 取 groups；用 JWKS 校验 CI JWT
 3. Runner 作业 → GitLab：克隆 acme/vault-config，读写 GitLab 托管的 Terraform state
-4. Runner 作业 → Vault：用 id_token 登录 auth/gitlab-ci，MR 只读 plan，main 才能 apply
+4. Runner 作业 → Vault：用 id_token 登录 auth/gitlab-ci，MR 只读 plan，main 才能 apply；两个 CI 角色只接受 Pod 网段的来源地址
 5. Vault Agent → Vault：K8s auth（audience=vault），读取 database/creds/app-rw
 6. Vault → MySQL：签发时 CREATE USER，租约到期或吊销时 DROP USER
 7. demo-app → MySQL：用临时账号读写 demo 库，凭据文件变化即换连接池
@@ -90,13 +92,15 @@ Vault 是唯一的信任中枢：人员和流水线的身份来自 GitLab，应�
 
 ## 身份与权限模型
 
-GitLab 组成员关系是唯一的授权来源：Vault 用 external group + group alias 把 OIDC `groups` claim 映射到 policy，人员登录角色本身只带 `default`。
+GitLab 专用授权组树 `access/` 是唯一的授权来源（见下文「统一授权组树」）：Vault 只认 `access/vault/` 下的叶子组，用 external group + group alias 把 OIDC `groups` claim 映射到 policy，人员登录角色本身只带 `default`。
 
-| GitLab 组 | 示例成员 | Vault policy | 能做什么 | 不能做什么 |
+| GitLab 授权组 | 示例成员 | Vault 群组 → policy | 能做什么 | 不能做什么 |
 | --- | --- | --- | --- | --- |
-| `acme/vault-admins` | alice | `vault-operator` | 读取全部配置、查看/吊销租约（应急）、拍 Raft 快照；在 GitLab 上是 vault-config 的 Maintainer，负责合并 MR | 直接改 policy / auth / 引擎；读 KV 秘密值；签发应用 DB 凭据 |
-| `acme/dba` | carol | `dba` | 签发 `dba-admin`（30 分钟）与 `readonly` DB 凭据；查看 DB 角色与连接配置；提 MR 改角色 | 签发 `app-rw`；合并 MR |
-| `acme/app-team` | bob | `app-developer` | 读写 `kv/demo-app/*` 静态配置；签发 `readonly` DB 凭据；提 MR | 签发 `app-rw` / `dba-admin`；合并 MR |
+| `access/vault/admins` | alice | `vault-admins` → `vault-operator` | 读取全部配置、查看/吊销租约（应急）、拍 Raft 快照；另被单独授予 `acme/vault-config` 的 Maintainer，负责合并 MR | 直接改 policy / auth / 引擎；读 KV 秘密值；签发应用 DB 凭据；往授权组加人 |
+| `access/vault/dba` | carol | `dba` → `dba` | 签发 `dba-admin`（30 分钟）与 `readonly` DB 凭据；查看 DB 角色与连接配置；提 MR 改角色 | 签发 `app-rw`；合并 MR |
+| `access/vault/app-team` | bob | `app-team` → `app-developer` | 读写 `kv/demo-app/*` 静态配置；签发 `readonly` DB 凭据；提 MR | 签发 `app-rw` / `dba-admin`；合并 MR |
+
+下文的 vault-admins、dba、app-team 指上表的 Vault 群组。授权组成员一律是 Guest；能否提 MR、能否合并由 `acme/vault-config` 的项目角色决定，两者分开授予。
 
 机器身份与人员分开：
 
@@ -110,11 +114,76 @@ GitLab 组成员关系是唯一的授权来源：Vault 用 external group + grou
 
 1. Vault 生成带 state/nonce 的授权 URL，浏览器跳到 GitLab `/oauth/authorize`（scope `openid profile email`，应用标记为 trusted，不弹同意页）。
 2. 用户在 GitLab 用密码 + TOTP 验证码登录后带 code 回调 Vault；Vault 用 client secret 换 ID token，并调 userinfo 拿到 `groups`。
-3. Vault 校验 `bound_claims`：`groups` 必须匹配 `acme/*`，不在任何子组的人登录即失败。
+3. Vault 校验 `bound_claims`：`groups` 必须匹配 `access/vault/*`。不在任何 Vault 授权组的人登录即失败，包括只在 `acme` 下协作写代码的人和只有 Argo CD 权限的人。
 4. 以 `sub`（不可变的 GitLab 用户 ID）为实体别名，`preferred_username`/`email` 写入元数据供审计；按 `groups` 匹配 external group，叠加 policy。
 5. 发放 token：TTL 1h，最长 8h；离开组后旧 token 仍可续期到 8h（续期不重新检查群组），紧急时由 operator 按实体吊销。
 
-**注意**：GitLab 的 `groups` 会向下继承——父组 `acme` 的成员自动出现在所有子组里。因此只把人放进叶子组，`acme` 本身只保留管理员。
+**统一授权组树**（与 Argo CD 共用；2026-12-03 定并在本分支实施）
+
+Vault 和 Argo CD（argocd-oidc-gitlab 仓库，ADR-0002）共用一棵 GitLab 授权组树。两者读的是同一份 userinfo `groups`：完整路径，含从上级组继承来的成员资格。区别只在于各自放行哪棵子树、把路径映射成什么权限。
+
+```text
+access/                    私有顶级组；Owner 只有被封禁的专用账号 access-owner；只有 Owner 能建、改名、迁移子组
+├── vault/                 Vault：bound_claims = access/vault/*
+│   ├── admins             → Vault 群组 vault-admins（vault-operator）
+│   ├── dba                → dba
+│   └── app-team           → app-team（app-developer）
+└── argocd/                Argo CD：Dex 白名单只列这里的叶子组
+    ├── platform/{admins,sre,devops,auditors}
+    └── projects/<项目>/{owners,viewers}
+acme/                      代码与 MR 协作（vault-config 等项目），不作为任何工具的授权依据
+```
+
+原来的 `acme/<团队>` 模型有三个问题：
+
+1. 授权组兼作合并权限的来源。`acme/vault-admins` 共享给 vault-config 时，有效权限取两者中较低的一个，成员只好设为 Maintainer（见「实施中的关键调整」）。而 Maintainer 能往这个组里加人：有合并权限的人或他们泄漏的 PAT，能把任何人提成 Vault 管理员，只能靠 `bootstrap/gitlab` 的 plan 事后发现。
+2. `bound_claims = acme/*` 放行所有 acme 子组。以后为代码协作新建的子组，成员也能登录 Vault（只拿到 `default`）。
+3. 上层组的成员会继承到全部子组。2026-12-03 用 API 核对：root 是 `acme` 的 Owner，因此也是 `acme/vault-admins` 的成员，另两个子组按同一规则也是。按继承规则，root 能以三个策略登录 Vault（未实测登录）。
+
+| 规则 | 原因 |
+| --- | --- |
+| 每个工具只放行自己的子树：Vault 用 `bound_claims = access/vault/*`，Argo CD 用 Dex 白名单 | 有 Argo CD 权限的人登录不了 Vault，反之亦然 |
+| 一个组只在一个工具里有含义。一人要多个工具的权限就进多个叶子组，组合写在 Terraform 的人员清单里；不建跨工具共用的岗位组 | 接入新工具时，岗位组会把新工具的权限悄悄发给所有现有成员 |
+| 人只加在叶子组，角色 Guest | `groups` claim 不区分成员角色，Guest 也会出现在里面；Guest 是最低的角色，不能管理成员，授权组里没人能给别人加权限 |
+| `access`、`access/vault` 没有可登录的直接成员；Owner 只有被封禁的专用账号 | 上层组的成员（包括 Owner）会出现在下面所有叶子组的 `groups` 里 |
+| vault-config 的合并权限直接授予项目成员，不再把授权组共享给项目 | 合并权限和 Vault 权限脱钩 |
+| 授权组不改名、不迁移、不删除；只有实例管理员能建顶级组（实例设置 `can_create_group = false`） | Vault 的群组别名和 Argo CD 的 RBAC 都按路径字符串匹配；改名后两边映射同时失效，而且不报错。`access` 一旦被删或改名，能建顶级组的人就能重建同名组、自己当 Owner，再把自己加进 `access/vault/admins` |
+
+**专用 Owner**：GitLab 要求顶级组有 Owner，通过 API 建组的 root 会自动成为 Owner。`bootstrap/gitlab` 建一个专用账号 `access-owner`：随机密码（`force_random_password`，没人知道），状态为 blocked（不能网页登录、令牌不可用、走不了 OIDC），作为 `access` 唯一的 Owner；`gitlab-bootstrap.sh` 随后把 root 移出 `access`，并检查 Owner 只有它一个。成员由 `bootstrap/gitlab` 以实例管理员身份（Admin Mode）管理，管理员不需要是组成员。最初设计用 Owner 级的组访问令牌，实测不行：GitLab 计算"最后一个 Owner"时不算机器人用户，移出 root 返回 403；被封禁的普通用户则算 Owner（2026-12-03 在 19.6.2 CE 上实测）。这个账号永远不能解封：谁以它登录，谁就拿到全部授权组；`make verify` 检查它仍是 blocked。生产上 Premium 可以改用 service account；成员变更来自一个单独项目（如 `access-config`）的 MR 流水线，它的 Maintainer 与 vault-config 的不是同一拨人；接入企业 IdP 后改由 IdP 管理（见「身份提供方演进」）。
+
+**间接权限**：一个组只在一个工具里有含义，但权限会经 Kubernetes 和流水线传到 Vault。评审授权组时按下表看有效权限，而不只看直接映射：
+
+| 组或角色 | 直接权限 | 经由其他工具拿到的 Vault 权限 | 约束 |
+| --- | --- | --- | --- |
+| `access/vault/admins` + vault-config Maintainer | `vault-operator`；合并并 apply | apply 能写策略并绑定身份，间接等同 root | 签名 apply（待设计），见「威胁模型与安全加固」 |
+| vault-config Developer（bob、carol） | 提 MR | MR 里的代码能把 plan 作业的 CI JWT 发出去，换到只读的 plan 角色 | 只读；`token_bound_cidrs` 限定 runner 网段 |
+| `access/argocd/projects/<p>/owners` | 同步项目 p 的应用 | 能在 p 的命名空间起 Pod，用那里的 SA 做 Kubernetes 登录，拿到对应的 Vault 角色（如 demo-app 的 `app-rw`） | AppProject 的 destinations 只含 p 的命名空间，不能含 `vault`、`gitlab-runner*` 和各数据存储的命名空间 |
+| `access/argocd/platform/admins` | 管理所有应用和集群资源 | 任何 SA 的 Vault 角色 | 人数最少，按核心人员保护（见「GitLab 权限分级」） |
+| `access/jenkins/admins`（设计） | Jenkins 管理员 | `auth/jenkins` 下全部角色：controller 持有签发 ID token 的私钥 | Jenkins 角色只给应用级只读，见「Jenkins 接入（设计）」 |
+
+**与 Argo CD ADR-0002 的冲突**（Argo CD 侧另行修改）：argocd-oidc-gitlab 的 ADR-0002 仍是独立顶级组 `argocd-access`，Owner 为 1–2 名平台管理员并接受"Owner 继承全部角色"，还允许项目负责人管理自己项目的 viewers。共用 `access/` 后：
+
+1. 人类 Owner 会继承 `access/vault/admins`，等于自动成为 Vault 管理员，与"Owner 只有被封禁的专用账号"冲突。Argo CD 侧要改用同一条规则。
+2. 委派 viewers 管理需要 Maintainer，和"一律 Guest"冲突。可以作为例外保留，但只限 `access/argocd/projects/*/viewers` 这类叶子组：`subgroup_creation_level = owner`，Maintainer 只能管这一个组，管不到兄弟组和上层组。例外要写进上面的规则表。
+
+建议 Argo CD 仓库出一份新 ADR 取代 0002。
+
+**迁移步骤**（代码只保留最终状态，没有迁移开关；`make up` 新建的环境直接是最终状态。Argo CD 侧在自己的仓库里把 `argocd-access/` 改成 `access/argocd/`）
+
+生产环境按"先建新、后删旧"分三步，每一步之后人员都能登录：
+
+1. GitLab 只做新增：建 `access/` 树、叶子组的 Guest 成员、`access-owner`、vault-config 的项目成员、代码协作组 `acme/developers`。旧的 `acme/<团队>` 组和两个组共享先保留（一次性变更，不进代码）。
+2. vault-config 提 MR：群组别名改为 `access/vault/*` 路径，`bound_claims` 改为 `access/vault/*`，Vault 群组名和策略不变。加 `moved` 块把 `team["acme/<x>"]` 移到 `team["access/vault/<x>"]`，Vault 群组保留、别名原地改名，已签发的人员 token 不受影响（建议做法，未实测）。
+3. 删除旧组和组共享，把 root 移出 `access`，再跑 `make gitlab-creds` 和 `make verify`。
+
+演示环境 2026-12-03 一次迁完，实际顺序：
+
+1. `make break-glass` → `make vault-layer0` → `make break-glass-end`：两个 CI 角色加 `token_bound_cidrs`（只改这 2 个资源）。
+2. 只应用新的命名空间 `gitlab-runner-protected` 和 Kafka 的 NetworkPolicy。没有整份应用 `kafka.yaml`：运行中的 Kafka StatefulSet 和仓库有一处既有漂移（缺 `agent-inject-perms-broker.pem` 注解），整份应用会重启 Kafka。
+3. `make gitlab-bootstrap`：14 增 2 改 9 删。移出 root 时遇到上面"专用 Owner"里的 403，改成封禁账号后重跑。从这一步到第 5 步 apply 完成，人员都登录不了 Vault；演示中约半小时，大部分时间花在排查这个问题上。
+4. `make runner`：装上受保护 Runner。
+5. `make mr-sync`：bob 提 MR，plan 为 6 增 2 改 6 删，策略检查通过；alice 合并，main 的作业全部跑在受保护 Runner 上，apply 成功。因为 `for_each` 的键变了，三个 Vault 群组是删掉重建的。按 Vault 的规则，迁移前签发的人员 token 在重新登录或续期之前没有团队策略（推断，未实测）。生产上用第 2 步的 `moved` 块避免。
+6. `make verify`：全部通过。
 
 ## MySQL 动态凭据
 
@@ -244,32 +313,32 @@ demo-app 是一个 Go 写的留言板，不认识 Vault：它只读 Vault Agent 
 
 1. **cluster**：创建 kind 集群，给 CoreDNS 加 rewrite，创建带 PSA 标签的命名空间。
 2. **gitlab**：部署 Omnibus，等待 `/-/readiness`；用 `gitlab-rails runner` 给 root 创建一个 2 天过期的 PAT，scope 为 `api` + `admin_mode`（开启 Admin Mode 后，管理 API 只认带 `admin_mode` scope 的 token）。
-3. **gitlab-bootstrap**：Terraform 创建组 `acme` 及三个子组、用户 alice/bob/carol/eve（eve 不在任何子组，用于反向测试）、OIDC 应用（confidential，scope 仅 `openid profile email`，标为 trusted 免同意页）、带流水线护栏的项目 `acme/vault-config`、instance Runner；关闭注册，默认私有可见性；对所有人（含管理员）强制两步验证、无宽限期，并开启 Admin Mode。随后经 `gitlab-rails runner` 为 root 和演示用户登记 TOTP（种子经 stdin 传入，存于 `.secrets/gitlab-totp.json`）。
-4. **runner**：Helm 安装 Runner（Kubernetes executor，非特权）。放在 Vault 之前，第 7 步推送代码后流水线就能跑。
+3. **gitlab-bootstrap**：Terraform 创建用户 alice/bob/carol/eve；授权组树 `access/vault/{admins,dba,app-team}`（成员 Guest）和它的 Owner、被封禁的专用账号 `access-owner`；代码协作组 `acme/developers`（只有 eve，用于反向测试）；OIDC 应用（confidential，scope 仅 `openid profile email`，标为 trusted 免同意页）；带流水线护栏的项目 `acme/vault-config`，直接授予项目成员（alice Maintainer，bob、carol Developer）；两个 instance Runner（普通的和只接受保护分支的）。实例设置：关闭注册，默认私有可见性，禁用 Public，普通用户不能建顶级组，会话 8 小时（从登录起算），关闭 feed token；对所有人（含管理员）强制两步验证、无宽限期，并开启 Admin Mode。随后把 root 移出 `access`。随后经 `gitlab-rails runner` 为 root 和演示用户登记 TOTP（种子经 stdin 传入，存于 `.secrets/gitlab-totp.json`）。
+4. **runner**：Helm 安装两个 Runner（Kubernetes executor，非特权）：`gitlab-runner` 跑分支和 MR 作业，`gitlab-runner-protected` 只跑受保护分支的作业。放在 Vault 之前，第 7 步推送代码后流水线就能跑。
 5. **mysql / redis / couchbase / clickhouse**：各自生成 Vault 管理账号的一次性引导密码（K8s Secret），部署 StatefulSet；MySQL root 与 ClickHouse `default` 只允许 localhost 登录，Redis `default` 关闭，Couchbase `Administrator` 只用于 break-glass。
 6. **vault**：先构建并校验数据库插件镜像（`plugins.sh`），再 Helm 安装，`sys/init`（Shamir 3 份 / 门限 2），unseal。
 7. **vault-bootstrap**：用初始 root token 先 apply Layer 0（`bootstrap/vault`：各数据存储连接并 rotate-root、按 sha256 注册 ClickHouse 插件、Kafka CA 与 broker 身份），随即删除各存储的引导密码 Secret 和本地副本；部署 Kafka，写入种子 KV，再 apply Layer 1（`vault-config`，state 写入 GitLab 托管 state，宿主机经 port-forward 连 Kafka）；然后把 `vault-config/` 推到 GitLab、打开 `main` 分支保护，**最后吊销 root token**。第一条 main 流水线的 plan 应为 “No changes”。
 8. **app**：构建镜像、Trivy 扫描并生成 SBOM、`kind load`、部署。
 
-其他目标：`make verify` / `make verify-rotation`（端到端验证）、`make demo-mr`（自动走一遍 MR 变更流程）、`make mr-sync TITLE=… FILES=…`（把本地改过的 Layer 1 文件经 MR 同步到 GitLab）、`make lint` / `make scan`（左移检查）、`make unseal`（Vault Pod 重启后）、`make break-glass` → `make vault-layer0` → `make break-glass-end`（修改 Layer 0）、`make login AS=bob`、`make otp AS=bob`（GitLab 两步验证码）、`make db-users`、`make preload`（节点内拉镜像慢时）、`make redis` / `couchbase` / `clickhouse` / `kafka` / `plugins`（单独重新部署某个组件）、`make down` / `make clean`。
+其他目标：`make verify` / `make verify-rotation`（端到端验证）、`make demo-mr`（自动走一遍 MR 变更流程）、`make mr-sync TITLE=… FILES=…`（把本地改过的 Layer 1 文件经 MR 同步到 GitLab）、`make lint` / `make scan`（左移检查）、`make unseal`（Vault Pod 重启后）、`make break-glass` → `make vault-layer0` → `make break-glass-end`（修改 Layer 0）、`make login AS=bob`、`make otp AS=bob`（GitLab 两步验证码）、`make gitlab-creds [REVOKE=1]`（GitLab 凭据盘点）、`make gitlab-lockout AS=bob` / `make gitlab-unlock AS=bob`（一键封禁与恢复）、`make db-users`、`make preload`（节点内拉镜像慢时）、`make redis` / `couchbase` / `clickhouse` / `kafka` / `plugins`（单独重新部署某个组件）、`make down` / `make clean`。
 
 ## 团队协作日常流程
 
-维护 Vault = 给 `acme/vault-config` 提 MR：任何组成员都能提，流水线给出扫描结果和 plan，vault-admins 评审合并后手动触发 apply。
+维护 Vault = 给 `acme/vault-config` 提 MR：该项目的成员都能提，流水线给出扫描结果和 plan，vault-admins 评审合并后手动触发 apply。
 
 **只有受保护的 main 才拿得到 Vault 写权限**（Vault 配置变更流程 · 2 条泳道）
 
 ```mermaid
 flowchart TB
-  subgraph mr["MR 分支 · 任何组成员都能提 · 流水线只拿只读角色"]
+  subgraph mr["MR 分支 · vault-config 的项目成员都能提 · 流水线只拿只读角色"]
     direction LR
     a["<b>开分支提 MR</b><br/>alice / bob / carol<br/>改 policy、角色、TTL"] --> b["<b>校验与扫描</b><br/>fmt · validate<br/>gitleaks · trivy"]
-    b --> c["<b>terraform plan</b><br/>JWT 角色：只读 plan<br/>结果显示在 MR 小部件"]
+    b --> c["<b>terraform plan + 策略检查</b><br/>JWT 角色：只读 plan<br/>conftest 检查计划"]
     c --> d["<b>评审并合并</b><br/>仅 vault-admins<br/>流水线须成功"]
   end
   subgraph main["受保护的 main · 只有 vault-admins 能合并 · 只有这里拿得到写角色"]
     direction LR
-    e["<b>main 流水线</b><br/>扫描 + plan<br/>生成计划文件"] --> f["<b>手动触发 apply</b><br/>JWT 角色：apply<br/>仅受保护的 main"]
+    e["<b>main 流水线</b><br/>受保护 Runner<br/>扫描 + plan + 策略检查"] --> f["<b>手动触发 apply</b><br/>JWT 角色：apply<br/>仅受保护的 main"]
     f --> g["<b>配置生效</b><br/>state 加锁写回 GitLab<br/>审计含 pipeline_id"]
   end
   d -->|"合并到 main"| e
@@ -279,8 +348,8 @@ MR 流水线运行的是提交者可以修改的代码，所以只拿只读角�
 
 | 场景 | 谁 | 怎么做 | 生效时间 |
 | --- | --- | --- | --- |
-| 新人入职 | GitLab 组 Owner | 把人加进对应子组 | 下次登录 Vault |
-| 离职 / 转岗 | GitLab 组 Owner | 移出子组或封禁账号；紧急时 operator 吊销该实体的 token | 新登录立即失败，旧 token 默认 1h 过期，但可续期到 8h（续期不重新检查 GitLab 群组） |
+| 新人入职 | 授权组树的管理者（demo：改 `bootstrap/gitlab` 的人员清单后 `make gitlab-bootstrap`；生产：MR 或 IdP 同步） | 把人加进 `access/vault/` 下对应的叶子组（Guest）；要提 MR 的人另加 vault-config 的项目成员 | 下次登录 Vault |
+| 离职 / 转岗 | 同上 | 移出叶子组和 vault-config 项目，或封禁账号；紧急时 operator 吊销该实体的 token | 新登录立即失败，旧 token 默认 1h 过期，但可续期到 8h（续期不重新检查 GitLab 群组） |
 | 改 policy / 新增 DB 角色 | 任何成员提 MR，vault-admins 合并 | MR → 流水线（只读 plan）→ 评审 → 合并 → main 流水线手动 apply | apply 完成 |
 | 改应用静态配置 | app-team | 在 Vault UI 改 `kv/demo-app/config`（秘密值不进 Git） | Agent 30 秒内重渲染 |
 | 临时查库 | app-team / dba | `vault read database/creds/readonly` | 立即，1h 后自动删除账号 |
@@ -292,19 +361,21 @@ MR 流水线运行的是提交者可以修改的代码，所以只拿只读角�
 - `main` 禁止直接 push，只有 Maintainer（vault-admins）能合并和运行 apply；开启“流水线成功才能合并”和“讨论解决才能合并”。
 - MR 流水线跑的是提交者可以修改的代码，因此只拿得到只读角色；写权限只绑定受保护的 `main`。
 - apply 使用同一流水线里 plan 产出的计划文件，`resource_group` 串行化，state 锁防并发；plan 摘要显示在 MR 的 Terraform 小部件里。
+- `policy` 作业用 conftest 检查计划的 JSON（`vault-config/policy/`）：`path "*"`、评审过的例外以外的 sudo 和对 `sys/` `identity/` `auth/` 的写、Kubernetes 角色绑定 Runner、GitLab 或 Vault 的命名空间、`access/vault/*` 以外的群组别名，都直接失败；所有改动"谁能拿到什么"的资源都列成警告给评审人看。apply 依赖它通过。它在 GitLab 里跑、定义在同一个仓库里，MR 也能改它，所以只是评审辅助，不是边界。
+- MR 和分支的作业跑在普通 Runner，受保护 main 的作业跑在受保护 Runner（按分支选 tag，受保护 Runner 不接非保护分支的作业）。
 - 项目设置 `ci_pipeline_variables_minimum_override_role = no_one_allowed`（不能临时注入 `TF_VAR_*`），`ci_forward_deployment_enabled = false`（过期的 apply 作业不能运行）。
 - 流水线的 token 不能直接修改 Layer 0：audit、auth 方法配置和它自己的 JWT 角色与策略都不在 `vault-config` 里。但 apply 角色能写策略并把策略绑到身份上，间接等同 root，见「威胁模型与安全加固」。
 - 审计日志里能看到：人员操作带 GitLab 用户名，流水线操作带 `user_login`、`pipeline_id`、`ref`。
 
 ## 实施中的关键调整
 
-落地时有 26 处与初稿不同或需要补充（第 11–22 处来自扩展组件，后 4 处来自 GitLab 两步验证与 Admin Mode），最重要的是把 Vault 配置拆成两层：Layer 0 只能用 root / break-glass 修改，Layer 1 走 MR 流水线。
+落地时有 30 处与初稿不同或需要补充（第 11–22 处来自扩展组件，第 23–26 处来自 GitLab 两步验证与 Admin Mode，后 4 处来自 GitLab 加固），最重要的是把 Vault 配置拆成两层：Layer 0 只能用 root / break-glass 修改，Layer 1 走 MR 流水线。
 
 | 发现 | 影响 | 处理 |
 | --- | --- | --- |
 | Vault 的 JWT/OIDC auth 配置是整体覆盖写入；write-only 的 client secret 只在提供时才发送 | 流水线无法安全地托管 auth 方法配置；合并的 MR 理论上可以关闭审计或扩大流水线自身权限 | 拆成两层。Layer 0 `bootstrap/vault`：audit、auth 方法配置、CI 自身的 JWT 角色与策略、数据存储连接、插件注册、Kafka CA 与 broker 身份，只能 `make break-glass` → `make vault-layer0` 修改。Layer 1 `vault-config`：策略、群组映射、OIDC/k8s 角色、数据存储角色、Kafka ACL，走 MR。拆分只挡住直接修改：apply 仍能写策略并绑定身份，间接提权，见「威胁模型与安全加固」 |
 | Vault 2.x 默认要求 token 才能调用 `generate-root` | 没有常驻 root、IdP 又故障时，break-glass 无法使用 | 服务器配置 `enable_unauthenticated_access = ["generate-root"]`；每次尝试仍写入审计日志 |
-| GitLab 群组共享给项目时，有效权限取共享角色与该成员在组内角色中较低的一个 | alice 实际只有 Developer 权限，合并时返回 401 | vault-admins 成员在其组内设为 Maintainer。代价是他们能往 vault-admins 加人；成员由 `bootstrap/gitlab` 管理，漂移会在 plan 中暴露，生产环境改用 IdP 群组同步 |
+| GitLab 群组共享给项目时，有效权限取共享角色与该成员在组内角色中较低的一个 | alice 实际只有 Developer 权限，合并时返回 401 | 最初：vault-admins 成员在其组内设为 Maintainer，代价是他们能往 vault-admins 加人。2026-12-03 改为：不再把授权组共享给项目，vault-config 的项目成员（alice Maintainer，bob、carol Developer）由 `bootstrap/gitlab` 直接授予，授权组成员一律 Guest，见「统一授权组树」 |
 | Agent 持久缓存需要默认 SA token，而 demo-app 不挂载它 | init 容器和 sidecar 各签发一个 MySQL 账号 | 只用 sidecar（`agent-pre-populate: "false"`）；`/readyz` 在 `db.json` 渲染出来之前保持 NotReady；每个 Pod 只有一个账号 |
 | CI 的 plan 读取 OIDC mount 的 accessor 时返回 403 | 流水线失败 | Layer 0 的 CI 策略授予 `sys/mounts/auth/oidc` 的 read 权限，不需要 sudo |
 | GitLab 19 对受信应用的 `/oauth/authorize` 返回 “Redirecting” 页面（JS 跳转），不是 302 | 无浏览器登录脚本拿不到授权码 | `scripts/oidc-login.sh` 两种响应都能处理 |
@@ -328,6 +399,10 @@ MR 流水线运行的是提交者可以修改的代码，所以只拿只读角�
 | GitLab 19 的验证码页是 Vue 组件，HTML 里没有表单 | 无浏览器登录脚本找不到要提交的字段 | `oidc-login.sh` 识别 `#js-2fa`，用页面 meta 里的 CSRF token 向 `/users/sign_in` 提交 `user[otp_attempt]`，要求返回 302 |
 | 同一用户在一个 30 秒窗口内只能用一次验证码（`consumed_timestep` 防重放） | 同一用户连续登录两次，第二次返回 401 | 脚本记下每个用户上次用码的时间，同一窗口内就等到下一个窗口（留 1 秒时钟偏差）；也可用 `GITLAB_OTP` 传入自己认证器上的验证码 |
 | 开启 Admin Mode 后，管理 API 只认带 `admin_mode` scope 的 PAT | 只有 `api` scope 的引导 token 调管理 API 返回 403，Terraform 和 MR 脚本都会失败 | 引导 token 加上 `admin_mode` scope；`gitlab.sh` 检查 scope，缺少就重新签发 |
+| GitLab 计算"最后一个 Owner"时不算机器人用户（组访问令牌） | 用 Owner 级组访问令牌当 `access` 的 Owner 后，移出 root 仍返回 403 | 改用被封禁的专用账号 `access-owner`：被封禁的普通用户算 Owner。撤销组访问令牌后，它的机器人用户仍是 active 的成员，要以管理员身份删除这个用户 |
+| 宿主机经 NodePort 访问 Vault 时，来源地址被 SNAT 成节点网桥地址 `10.244.0.1` | `token_bound_cidrs = 10.244.0.0/16` 挡不住从笔记本重放的 CI JWT | CIDR 列表覆盖 Pod 网段 `10.244.0.0/24` 但去掉 `.1`（7 个前缀）；从宿主机登录返回 `permission denied`，同样的请求从 Pod 发出则进入 JWT 校验。生产上要确认负载均衡保留来源地址 |
+| `identity/entity/id/*` 的 update 不只能改 `disabled`，还能写实体的 `policies` | vault-operator 能给自己的实体加任意策略（包括 `vault-config-apply`），绕过 MR | 该路径加 `allowed_parameters = { "disabled" = [] }`；计划策略检查拒绝没有这个限制的写权限；`make verify` 检查 alice 给自己加策略返回 403 |
+| `vault-config` 里 `for_each` 的键从 `acme/<x>` 改成 `access/vault/<x>` | Terraform 删除并重建 Vault 群组，群组 ID 变化 | 演示环境接受；生产迁移用 `moved` 块保留群组（见「迁移步骤」） |
 
 ## 威胁模型与安全加固
 
@@ -339,47 +414,53 @@ GitLab 在 Vault 的可信计算基里：谁能让 GitLab 替他签发 ID token 
 - 一条合并后被 apply 的 MR 可以新建一条 `path "*"` 带 `sudo` 的策略，绑到攻击者能登录的身份上，再用这个身份改 Layer 0：关审计、改 CI 自己的角色。
 - Vault 社区版不能按内容限制策略（Sentinel、Control Groups 是企业版功能）。两层拆分防的是误操作和单个 MR 直接越权，防不住恶意合并。
 
-**各类凭据泄漏后能走多远**（2026-12-03 在本环境核对）
+**各类凭据泄漏后能走多远**（2026-12-03 在本环境核对，「现状」列已按 `feat/gitlab-hardening` 实施后的状态更新）
 
 | 攻击者拿到 | 能做到 | 2FA 能否拦截 | 现状 |
 | --- | --- | --- | --- |
 | 密码 | 登录不了网页；开启 2FA 后，密码也不能用于 Git over HTTPS 和 API | 能 | 已对所有人强制 2FA，无宽限期 |
-| 会话 cookie | 等同本人已登录：能完成 Vault OIDC 登录，拿到本人的 Vault 权限；vault-admins 的 cookie 还能合并并 apply | 不能 | 会话有效期 7 天（`session_expire_delay` = 10080 分钟） |
-| PAT（`api` scope） | 全程用 API 提交、开 MR、合并、启动 apply（`make demo-mr` 就是这样跑的）；vault-admins 的 PAT 还能往 `acme/vault-admins` 加人；不能登录 Vault | 不能 | PAT 必须设过期时间；CE 不能限制最长有效期，也不能给 PAT 绑定来源 IP |
+| 会话 cookie | 等同本人已登录：能完成 Vault OIDC 登录，拿到本人的 Vault 权限；vault-admins 的 cookie 还能合并并 apply | 不能 | 会话 8 小时，从登录时算起，活跃也不续期（原来 7 天） |
+| PAT（`api` scope） | 全程用 API 提交、开 MR、合并、启动 apply（`make demo-mr` 就是这样跑的）；授权组成员一律 Guest，PAT 不能再往授权组加人，但 Maintainer 的 PAT 仍能给 vault-config 加 Maintainer，即扩大合并权限；不能登录 Vault | 不能 | PAT 必须设过期时间；CE 不能限制最长有效期，由 `make gitlab-creds` 按 7 天上限盘点和吊销；不能给 PAT 绑定来源 IP |
 | SSH key | 推分支；按 GitLab 文档，Maintainer 还能用 push options 建 MR 并设为流水线通过后自动合并（CE 不强制审批；未实测）；启动不了手动的 apply | 不能 | 本环境没有暴露 SSH，也没有人登记 SSH key |
-| plan 作业的 CI JWT | MR 里的代码能在 plan 作业里把 JWT 发出去；它只能换只读的 plan 角色，短时有效 | 不适用 | 角色未绑定来源网段 |
+| plan 作业的 CI JWT | MR 里的代码能在 plan 作业里把 JWT 发出去；它只能换只读的 plan 角色，短时有效 | 不适用 | 角色绑定 Pod 网段（`token_bound_cidrs`），在集群外重放被拒；在集群内仍能换到只读的 plan 角色 |
 | GitLab 管理员或实例本身 | 管理员能替任何人签发 PAT、改群组成员；拿到服务器或数据库，还能用 CI JWT 的签名私钥伪造任意 ref 的 JWT，直接以 apply 角色登录 Vault | 不能（Admin Mode 只让管理员 PAT 多要一个 `admin_mode` scope） | 无缓解 |
 
-**加固措施**（状态随实施更新）
+**加固措施**（状态随实施更新；「OWASP」列是 [OWASP Top 10 CI/CD Security Risks](https://owasp.org/www-project-top-10-ci-cd-security-risks/) 的编号：1 流程控制，2 身份与访问管理，4 流水线投毒，5 流水线权限，6 凭据卫生，7 系统配置，9 制品完整性，10 日志与可见性）
 
-| 层 | 措施 | 防住什么 | 状态 |
-| --- | --- | --- | --- |
-| 身份 | 对所有人（含管理员）强制 2FA，无宽限期 | 只偷到密码 | 已实施 |
-| 身份 | Admin Mode：管理操作要重新验证，管理员 PAT 要带 `admin_mode` scope | 管理员的普通会话或普通 PAT 被盗 | 已实施 |
-| 身份 | PAT 必须设过期时间 | 永不过期的 token | 已实施 |
-| 身份 | 会话有效期从 7 天缩到 8 小时（`session_expire_delay` = 480） | 偷来的 cookie 长期可用 | 待实施 |
-| 身份 | 凭据清理：定时用管理 API 吊销超过 7 天的 PAT、vault-admins 持有的 `api` PAT、没设过期时间的 SSH key；`make verify` 做同样的检查 | 遗留的长期凭据；CE 没有最长有效期设置（Ultimate 功能） | 待实施 |
-| 身份 | Vault Login MFA：`auth/oidc` 强制 TOTP，种子存在 Vault，配置放 Layer 0（见下文） | GitLab 被攻破、会话被盗或有人被加进 GitLab 群组后，以人员身份登录 Vault | 待实施 |
-| 身份 | WebAuthn 硬件密钥代替 TOTP | 钓鱼页面实时转发验证码；TOTP 种子和密码放在一起 | 上生产时 |
-| 身份 | 人员身份由企业 IdP 签发，GitLab 和 Vault 的群组都从 IdP 同步 | 在 GitLab 里改群组成员即可提权 | 上生产时 |
-| 网络 | GitLab 的 HTTPS 和 SSH 只对 VPN、零信任代理和 runner 开放 | 泄漏的 PAT、SSH key、cookie 在公司网络外使用（CE 不能按单个凭据限 IP；群组 IP 限制要 Premium，也只按网段） | 上生产时 |
-| 网络 | 零信任代理：每个请求都要 SSO 和受管设备证书 | 凭据离开受管设备后使用 | 上生产时 |
-| 网络 | Layer 0 的 `vault-config-plan`、`vault-config-apply` 设 `token_bound_cidrs` = runner 的 Pod 网段（kind 默认 `10.244.0.0/16`） | 被偷的 CI JWT 在集群外登录 Vault | 待实施 |
-| 变更控制 | apply 需要 GitLab 之外的因素：合并后由 vault-admin 用硬件密钥签 tag，集群内控制器（如 Flux + tofu-controller）验签后才 apply，并删除 `vault-config-apply` JWT 角色 | PAT、cookie、恶意合并、GitLab 实例被攻破；唯一能让 GitLab 失守也改不了 Vault 的措施 | 待设计 |
-| 变更控制 | 强制审批：approval rules + CODEOWNERS（至少 2 人，提交者不能自批），protected environment 限定能 apply 的人 | 单人自提自合 | 需付费版 |
-| 变更控制 | plan 阶段用 conftest 检查计划 JSON：拒绝 `path "*"`、`sudo`、`sys/*`，新的群组别名和角色绑定单独标注 | 明显的提权 MR、评审疏忽；检查跑在 GitLab 里，挡不住 GitLab 失守 | 待实施 |
-| 检测 | Vault 审计日志（现在只在 stdout）送 SIEM 并告警：策略变更、新的群组和别名、新的 OIDC 和 Kubernetes 角色、找不到对应合并记录的 apply 登录、`sys/generate-root/*` | 恶意 apply、break-glass 被滥用无人察觉 | 上生产时 |
-| 检测 | PAT 的 `last_used_ips` 和 GitLab `api_json.log` 的 `remote_ip` 送 SIEM，vault-admins 的 token 在公司网段外使用就告警 | 泄漏的 PAT | 上生产时 |
-| 检测 | `make verify` 列出 Vault 里全部策略、各挂载点的角色、identity 群组和 auth 挂载点，与代码对比 | 攻击者留下的后门：Terraform 只看得到自己管理的资源，新建的不会出现在 plan 里 | 待实施 |
-| 响应 | 一键封禁 `make gitlab-lockout AS=<user>`：封禁 GitLab 用户（PAT、SSH key、会话一起失效），并禁用其 Vault 实体（`disabled=true`，该实体的 token 立即不能用） | 已知泄漏后的处置时间 | 待实施 |
-| 响应 | `make gitlab-disconnect` / `make gitlab-reconnect`：删除信任 GitLab 的角色、吊销 token；接回前轮换签名密钥（见下文） | GitLab 被攻破后 Vault 继续信任它 | 待实施 |
-| 响应 | break-glass 解码时一次性密码不再进命令行参数（现在是 `-otp=…`） | 本机其他用户从 `ps` 看到一次性密码，配合 encoded token 解出 root | 待实施 |
+| 层 | 措施 | 防住什么 | OWASP | 状态 |
+| --- | --- | --- | --- | --- |
+| 身份 | 对所有人（含管理员）强制 2FA，无宽限期 | 只偷到密码 | 2 | 已实施 |
+| 身份 | Admin Mode：管理操作要重新验证，管理员 PAT 要带 `admin_mode` scope | 管理员的普通会话或普通 PAT 被盗 | 2 | 已实施 |
+| 身份 | PAT 必须设过期时间 | 永不过期的 token | 6 | 已实施 |
+| 身份 | 统一授权组树：授权组与协作组分开，成员一律 Guest，上层组没有可登录的成员（Owner 是被封禁的专用账号），`bound_claims` 收窄到 `access/vault/*`（见「统一授权组树」） | 有合并权限的人往授权组加人；`acme/*` 协作子组的成员，以及继承了全部子组的 root，都能登录 Vault | 2 | 已实施 |
+| 身份 | 只有实例管理员能建顶级组（`can_create_group = false`）；授权组不删除、不改名 | `access` 被删或改名后，有人抢注同名路径给自己授权 | 2 | 已实施 |
+| 身份 | 会话 8 小时，从登录时算起，活跃也不续期（`session_expire_delay` = 480，`session_expire_from_init`） | 偷来的 cookie 长期可用 | 2 | 已实施 |
+| 身份 | 凭据盘点：`make gitlab-creds` 列出并按规则吊销（PAT 超过 7 天、核心人员的 `api` PAT、没有过期时间的 SSH key 等），`make verify` 检查没有违规项；关闭 feed token（见「GitLab 权限分级」） | 偷到会话后留下的 PAT、SSH key 后门；CE 没有最长有效期设置（Ultimate 功能） | 6 | 已实施 |
+| 身份 | Vault Login MFA：`auth/oidc` 强制 TOTP，种子存在 Vault，配置放 Layer 0（见下文） | GitLab 被攻破、会话被盗或有人被加进 GitLab 群组后，以人员身份登录 Vault | 2 | 待实施 |
+| 身份 | WebAuthn 硬件密钥代替 TOTP | 钓鱼页面实时转发验证码；TOTP 种子和密码放在一起 | 2 | 上生产时 |
+| 身份 | 人员身份由企业 IdP 签发，GitLab 和 Vault 的群组都从 IdP 同步（见「身份提供方演进」） | 在 GitLab 里改群组成员即可提权；GitLab 失守时所有工具的人员登录一起失守 | 2 | 上生产时 |
+| 网络 | GitLab 的 HTTPS 和 SSH 只对 VPN、零信任代理和 runner 开放 | 泄漏的 PAT、SSH key、cookie 在公司网络外使用（CE 不能按单个凭据限 IP；群组 IP 限制要 Premium，也只按网段） | 7 | 上生产时 |
+| 网络 | 零信任代理：每个请求都要 SSO 和受管设备证书 | 凭据离开受管设备后使用 | 7 | 上生产时 |
+| 网络 | Layer 0 的 `vault-config-plan`、`vault-config-apply` 设 `token_bound_cidrs` = Pod 网段 `10.244.0.0/24` 去掉 `.1`（宿主机经 NodePort 进来的流量被 SNAT 成 `.1`） | 被偷的 CI JWT 在集群外登录 Vault | 5 | 已实施 |
+| 流水线 | Runner 拆成受保护和普通两个，分属两个命名空间：受保护分支的作业只在受保护 Runner 上跑 | MR 作业碰到持有 apply 角色的作业的 Pod、缓存和 JWT | 4、5 | 已实施 |
+| 变更控制 | 非核心人员只能做可撤销的操作：所有项目的 main / release 受保护，发布 tag、容器 tag 受保护（vault-config 已有分支保护；其他项目上生产时） | 非核心人员的凭据丢失后被合并、发布或部署 | 1、9 | 部分实施 |
+| 变更控制 | apply 需要 GitLab 之外的因素：合并后由 vault-admin 用硬件密钥签 tag，集群内控制器（如 Flux + tofu-controller）验签后才 apply，并删除 `vault-config-apply` JWT 角色 | PAT、cookie、恶意合并、GitLab 实例被攻破；唯一能让 GitLab 失守也改不了 Vault 的措施 | 1 | 待设计 |
+| 变更控制 | 强制审批：approval rules + CODEOWNERS（至少 2 人，提交者不能自批），protected environment 限定能 apply 的人 | 单人自提自合 | 1 | 需付费版 |
+| 变更控制 | plan 后用 conftest 检查计划 JSON：拒绝 `path "*"`、未登记的 `sudo` 和 `sys/`、`identity/` 写权限、Kubernetes 角色绑定 runner 和 Vault 命名空间；新的群组别名和角色绑定单独提示 | 明显的提权 MR、评审疏忽；检查跑在 GitLab 里、定义在 MR 能改的 `.gitlab-ci.yml` 里，挡不住恶意合并和 GitLab 失守 | 1 | 已实施 |
+| 身份 | vault-operator 对实体的写权限只限 `disabled`（`allowed_parameters`），conftest 拒绝没有这个限制的实体写权限 | 运维人员给自己的实体加策略（包括 `vault-config-apply`），绕过 MR | 2 | 已实施 |
+| 检测 | Vault 审计日志（现在只在 stdout）送 SIEM 并告警：策略变更、新的群组和别名、新的 OIDC 和 Kubernetes 角色、找不到对应合并记录的 apply 登录、`sys/generate-root/*` | 恶意 apply、break-glass 被滥用无人察觉 | 10 | 上生产时 |
+| 检测 | PAT 的 `last_used_ips` 和 GitLab `api_json.log` 的 `remote_ip` 送 SIEM，vault-admins 的 token 在公司网段外使用就告警 | 泄漏的 PAT | 10 | 上生产时 |
+| 检测 | `make verify` 列出 Vault 里全部策略、各挂载点的角色、identity 群组和 auth 挂载点，与代码对比 | 攻击者留下的后门：Terraform 只看得到自己管理的资源，新建的不会出现在 plan 里 | 10 | 待实施 |
+| 响应 | 一键封禁 `make gitlab-lockout AS=<user>`：封禁 GitLab 用户（PAT、SSH key、会话一起失效），禁用其 Vault 实体并吊销它名下的 token（租约随之撤销），列出最近的操作；`make gitlab-unlock` 恢复 | 已知泄漏后的处置时间 | 6 | 已实施 |
+| 响应 | `make gitlab-disconnect` / `make gitlab-reconnect`：删除信任 GitLab 的角色、吊销 token；接回前轮换签名密钥（见下文） | GitLab 被攻破后 Vault 继续信任它 | 2 | 待实施 |
+| 响应 | break-glass 解码时一次性密码不再进命令行参数（原来是 `-otp=…`） | 本机其他用户从 `ps` 看到一次性密码，配合 encoded token 解出 root | 6 | 已实施 |
+| 下游 | Argo CD 的非核心角色只给 `get`、`sync`，不给 `override`、`exec`、`delete`（Argo CD 仓库） | 偷到 GitLab 会话的人经 Argo CD 绕过 Git 部署或进容器 | 2 | 待实施 |
 
 **实施顺序**
 
-1. 只改本仓库、成本低：会话 8 小时、凭据清理、CI 角色的 `token_bound_cidrs`、conftest 检查、一键封禁、break-glass 的一次性密码不进命令行参数。
-2. 让 GitLab 失守时人员登录不进 Vault，并能随时断开：Vault Login MFA、`gitlab-disconnect` / `gitlab-reconnect`、Vault 清单比对，加上下面的本地实测。
-3. 上生产前：收紧网络入口并加零信任代理，审计送 SIEM，接入企业 IdP 和 WebAuthn。
+1. 只改本仓库、成本低（分支 `feat/gitlab-hardening`，2026-12-03 已完成）：统一授权组树、禁止建顶级组、会话 8 小时、凭据盘点、Runner 拆分、CI 角色的 `token_bound_cidrs`、conftest 检查、一键封禁、break-glass 的一次性密码不进命令行参数。
+2. 让 GitLab 失守时人员登录不进 Vault，并能随时断开：Vault Login MFA（同时按人员清单预建实体，为更换 IdP 铺路）、`gitlab-disconnect` / `gitlab-reconnect`、Vault 清单比对，加上下面的本地实测。
+3. 上生产前：收紧网络入口并加零信任代理，审计送 SIEM，接入企业 IdP 和 WebAuthn，所有项目推广操作分级。
 4. 签名 apply：唯一能把 GitLab 移出 Vault 写路径的措施，改动最大，先单独写设计再实施。
 
 **Vault Login MFA**（设计，待实施）
@@ -443,6 +524,170 @@ GitLab 清理干净后接回：
 - SSH push options：GitLab Pod 里的 sshd 一直在 22 端口运行，只是 Service 没暴露。用 `kubectl port-forward pod/gitlab-0 2222:22` 连上，不必重建 kind 集群（宿主机端口映射只能在建集群时设）。给 alice 加一把临时 SSH key，推分支时带上建 MR 和自动合并的 push options；目标是一个与 main 保护规则相同的临时分支（禁止推送，Maintainer 合并），不动 main。检查 MR 是否建好、流水线通过后是否自动合并，测完删除 key 和分支。
 - 断网挡不住伪造的 CI JWT：从 GitLab 取出 CI JWT 的签名私钥，在宿主机签一个 `ref=main`、`ref_protected=true` 的 JWT。先用 NetworkPolicy 切断 Vault 到 GitLab 的出站，再用这个 JWT 登录只读的 `vault-config-plan` 角色，预期仍能登录（前提是 Vault 已缓存过公钥）。然后删除角色，预期被拒；最后重新 apply Layer 0 恢复。
 
+## GitLab 权限分级
+
+目标：只要核心人员没被攻破，其他人的 GitLab 凭据丢失都有挽救的余地。非核心身份只能做可以撤销的操作；合并、发布、部署、改权限、读生产秘密这类撤销不了的操作只有核心人员能做；每一种可撤销的操作都查得到、回滚得了。被读走的代码收不回来，所以仓库里不放秘密（gitleaks 把关），每个人只能读自己参与的项目。
+
+**核心人员**（演示中是 root 和 alice；生产 3–5 人）
+
+- 范围：GitLab 实例管理员；能触发授权组成员变更的人；高价值项目的 Maintainer（`acme/vault-config`、GitOps 仓库、CI 模板项目、授权组清单项目）。
+- 保护，也就是"核心人员没被攻破"这个前提的来源：管理员账号和日常账号分开，日常账号只是 Developer；WebAuthn 硬件密钥（CE 支持）；不长期持有 `api` scope 的 PAT（凭据盘点会标出）；只从受管设备或 VPN 登录；核心账号的登录、新 token、成员变更都告警（上生产时）。
+
+**操作分级**
+
+| 操作 | 能否撤销 | 非核心能否做 | 怎么保证（CE） |
+| --- | --- | --- | --- |
+| 推特性分支、开 MR、评论 | 能 | 能 | 默认 |
+| 合并到 main / release | 不能（等于上线） | 不能 | 受保护分支：禁止推送，只有 Maintainer 能合并，禁止强推 |
+| 在 main 上跑流水线、点手动作业 | 不能 | 不能 | GitLab 只允许能推送或合并受保护分支的人在该分支上跑流水线 |
+| 打发布 tag | 不能 | 不能 | 受保护 tag（如 `v*`）只允许 Maintainer 创建 |
+| 推镜像或包 | 可能被部署出去 | 能推，部署不出去 | 受保护容器 tag（Free，需新版 registry 元数据库）；部署端只接受受保护流水线签名的 digest（上生产时） |
+| 改 CI 变量、Runner、成员、分支保护、Webhook | 不能 | 不能 | 需要 Maintainer 或 Owner |
+| 把项目设为 Public、建顶级组 | 不能 | 不能 | 实例设置 `restricted_visibility_levels = [public]`、`can_create_group = false` |
+| 读私有代码 | 不能 | 只能读自己参与的项目 | 按项目授予成员；`acme` 顶级组不放人类直接成员 |
+
+**流水线隔离**：偷到凭据的人最常走的路是借流水线越权（OWASP CICD-SEC-4、CICD-SEC-5）。
+
+- 秘密不放 CI 变量；需要时从 Vault 取，写权限角色绑定 `ref_protected=true`。分支和 MR 流水线只拿只读角色。
+- Runner 拆成两个：受保护 Runner（命名空间 `gitlab-runner-protected`，`access_level = ref_protected`，tag `kind-protected`）只跑受保护分支的作业；普通 Runner（命名空间 `gitlab-runner`，tag `kind`）跑分支和 MR 作业。vault-config 的流水线按分支选 tag：受保护的 main 用 `kind-protected`，其余用 `kind`。MR 作者即使把作业标成 `kind-protected`，受保护 Runner 也不接。这样 MR 作业和持有 apply 角色的作业不在同一个 Runner、同一个命名空间里运行，前者碰不到后者的 Pod、缓存和 JWT。
+- 受保护分支使用单独的缓存（项目设置，默认开启）；`ci_pipeline_variables_minimum_override_role = no_one_allowed`；CI job token 只能访问白名单里的项目。
+- 受保护流水线的产物里不放秘密。`artifacts:access` 能限制下载，但社区报告 `developer` 级别限制不住 Guest 和 Reporter，不作依赖。
+
+**凭据盘点（防后门）**：偷到会话的人第一件事通常是给自己加 PAT 或 SSH key，会话过期、密码被改后照样能进来。CE 不能限制 PAT 的最长有效期，也不能强制 SSH key 过期（Ultimate 功能），所以用 `make gitlab-creds` 盘点，`make gitlab-creds REVOKE=1` 吊销违规项，`make verify` 检查没有违规项。生产上做成定时任务并告警。
+
+| 规则 | 演示中的判定 | 原因 |
+| --- | --- | --- |
+| PAT 有效期不超过 7 天 | 创建时间到过期日超过 7 天即违规 | 限制后门的存活时间 |
+| 核心人员不持有 `api` scope 的 PAT | 例外：root 的 `bootstrap` 令牌（2 天，`api` + `admin_mode`，引导和验证脚本用） | 核心人员的 `api` PAT 能合并并启动 apply，丢了就是核心权限丢了 |
+| SSH key 必须有过期时间 | 没有过期时间即违规 | 同上 |
+| 组和项目访问令牌、deploy token、deploy key 必须有过期时间；授权组树上不允许任何访问令牌 | 没有过期时间即违规；`access/` 及其子组上有令牌即违规 | 机器人凭据同样能当后门；`access` 上的 Owner 级令牌等于全部授权组 |
+| 不用流水线触发令牌 | 有即违规 | 触发令牌以其所有者的身份跑流水线，包括受保护的 main，不需要 `api` scope |
+| 关闭 feed token | 实例设置 `disable_feed_token = true` | RSS 和日历订阅用的 token 不过期，能读私有项目的动态 |
+
+会话有效期 8 小时，从登录时算起，活跃也不续期（`session_expire_delay = 480`，`session_expire_from_init = true`）：偷来的 cookie 最多用到当天结束。`make demo-mr` 和 `make mr-sync` 会给 bob、alice 签发 1 天的 `api` PAT 走 MR 流程，脚本退出时吊销，属于演示例外。
+
+**应急：一键封禁与恢复**
+
+`make gitlab-lockout AS=<user>`（用 GitLab 管理员令牌和一名 vault-admins 的 Vault 登录）：
+
+1. 封禁 GitLab 用户：会话、PAT、SSH key 一起失效，OIDC 登录也会失败。
+2. 按 GitLab 用户 ID（`sub`）找到对应的 Vault 实体，设 `disabled=true`：这个实体名下的 token 立即不能用。
+3. 吊销这个实体名下所有 Vault token，它们签出的数据库账号、证书等租约随之撤销（租约挂在 token 下面）。
+4. 列出最近 7 天这个人在 GitLab 的操作（push、MR、评论）和他触发的流水线，作为排查的起点。
+
+之后按清单回滚：关闭 MR，删除推上去的分支、tag、镜像，取消流水线，轮换这些流水线能读到的凭据。按上面的分级，这个清单有边界。`make gitlab-unlock AS=<user>` 解封并重新启用实体；生产上解封前还要重置密码、重新登记 2FA。
+
+第 3 步需要 vault-operator 能列出 token accessor、按 accessor 查询和吊销（`auth/token/accessors` 要 sudo）。这是事故响应权限：能让别人的 token 失效，但拿不到 token 本身，也得不到新的权限。改动走 vault-config 的 MR。
+
+**下游工具**：GitLab 是 Vault、Argo CD、Jenkins 的登录入口，丢一个 GitLab 会话等于丢了这个人在三个工具里的权限。"非核心只做可撤销的事"要延伸到下游：
+
+- Vault：Login MFA（种子不在 GitLab，见「威胁模型与安全加固」）是让 GitLab 凭据丢失不扩散到 Vault 的关键。app-team 写 KV 可以撤销（KV v2 有版本），读走的秘密撤销不了。
+- Argo CD：非核心人员只给 `get`、`sync`（从 Git 同步可以撤销），不给 `override`（能绕过 Git 换镜像）、`exec`、`delete`。
+- Jenkins：不给 Replay 和 Configure，见「Jenkins 接入（设计）」。
+
+**CE 做不到、靠补偿的**
+
+| 功能 | 需要的版本 | 本 demo 的补偿 |
+| --- | --- | --- |
+| 强制 MR 审批人数、CODEOWNERS 审批 | Premium | 只有核心人员能合并；签名 apply（待设计） |
+| 查看群组、项目审计事件；实时推送 | 查看要 Premium，推送要 Ultimate | 收集 `audit_json.log`、`api_json.log`、`production_json.log`，并定时用 API 盘点 |
+| PAT 最长有效期、SSH key 强制过期 | Ultimate | `make gitlab-creds` 盘点和吊销 |
+| 不可变容器 tag | Ultimate（Beta） | 受保护容器 tag + 部署端验签 |
+| 按单个凭据或群组限制来源 IP | 群组 IP 限制要 Premium，也只按网段 | 网络入口只对 VPN 和 runner 开放（上生产时） |
+
+## Jenkins 接入（设计，未部署）
+
+最重要的一条：Jenkins 不进入 Vault 的写路径，vault-config 仍然只由 GitLab CI apply。Jenkins controller 保存所有 Jenkins 凭据和签发 ID token 的私钥，脚本控制台能执行任意代码，插件也常出 CVE；Jenkins 管理员和任何攻破 controller 的人，都等于拿到了 Vault 授予 Jenkins 的所有角色的并集。接入后，Vault 信任的签发方从 GitLab 一个变成 GitLab 加 Jenkins 两个。
+
+| 信任关系 | 做法 | 不用的做法 |
+| --- | --- | --- |
+| 人员登录 Jenkins | `oic-auth` 插件对接 GitLab OIDC，从 userinfo 读 `groups`，按 `access/jenkins/*` 授权 | Jenkins 本地账号 |
+| Jenkins 拉代码、回写构建状态 | 组访问令牌：Developer，`api` scope，到期并轮换，只覆盖 Jenkins 要构建的仓库（不含 `acme/vault-config`、`access/*`）；webhook 带 secret token | root 或个人 PAT |
+| Jenkins 作业读 Vault 秘密 | 按用途选，见下表 | AppRole：`secret_id` 是静态秘密 |
+
+**Vault 认证**：HashiCorp Well-Architected Framework 认为 Jenkins 没有唯一首选，集群内 agent 的 Kubernetes 认证评级最高，JWT/OIDC 高，AppRole 中等。
+
+| 用途 | 认证方式 | 原因 |
+| --- | --- | --- |
+| 文件夹级的只读秘密（测试库只读账号、推镜像的凭据） | Kubernetes 认证：每个文件夹一个 agent 命名空间和 SA，Jenkins 的 Kubernetes cloud 只开放给对应文件夹 | 平台身份，没有要分发的秘密 |
+| 只允许 main 构建拿的角色 | JWT：`oidc-provider` 插件给每次构建签 ID token，Vault 新挂载点 `auth/jenkins`，角色用 `bound_subject` 精确绑定作业 URL（含分支）；流水线里 `vault write auth/jenkins/login jwt=…` | 同一个 multibranch 项目里 main 和 MR 构建共用文件夹和 cloud，Jenkinsfile 还能在 `podTemplate` 里指定 SA，Kubernetes 身份分不清是 main 还是 MR |
+
+两种角色都只给应用级只读，设 `token_bound_cidrs` 为 agent 网段，用 15 分钟的 batch token；从 agent 认证，不由 controller 替所有作业认证。
+
+**GitLab 的 `ref_protected` 替我们挡住、Jenkins 里要自己挡的**
+
+- Replay：有 Run/Replay 权限的人能在 main 作业的上下文里运行改过的流水线脚本，拿到 main 的 ID token。Job/Configure 默认带着这个权限，非核心人员两者都不给。
+- 改作业配置：能配置 multibranch 项目的人能换掉源仓库，作业 URL 和 `sub` 都不变。作业用 Job DSL 或 JCasC 写成代码。
+- MR 和 fork 构建：`MR-*` 作业不给 Vault 角色，最多给测试用的角色；fork 的 MR 只用目标分支的 Jenkinsfile。
+- controller：内置节点 0 个执行器；agent 是临时 Pod，放在单独的命名空间，PSA `restricted`。
+- 应急：`gitlab-disconnect` 改成通用的"断开某个签发方"，Jenkins 被攻破时删除 `auth/jenkins` 下的角色。
+
+**组树**
+
+```text
+access/jenkins/
+├── admins                               → Overall/Administer（≈ 全部 Jenkins 凭据 + 签名私钥，人数最少，按核心人员保护）
+└── folders/<文件夹>/{maintainers,users}  → 该文件夹的 Read/Build，没有 Replay、Configure
+```
+
+供应链：Jenkins 只做 CI（构建、测试、推镜像并签名），部署交给 Argo CD，部署端验签。这样 Jenkins 不持有集群凭据，被攻破也不能直接上线。
+
+待确认：`oidc-provider` 插件的默认 claim（README 只说 `sub` 默认是作业 URL、默认带构建号）；Vault 能否访问 Jenkins 的 discovery 地址（`<Jenkins>/oidc/.well-known/openid-configuration`）。
+
+## 身份提供方演进
+
+现在用 GitLab 当人员的 IdP，以后换成独立的 IdP（自建 Keycloak，或公司已有的 Entra、Okta、Google Workspace）。要换的只有人员登录：GitLab CI、Jenkins 的 JWT 和 Kubernetes 身份都是工作负载身份，Vault 的策略也不动。目标是让切换只改配置，不做迁移。
+
+**换 IdP 时会断的地方，现在就做准备**
+
+| 会断什么 | 准备 | 状态 |
+| --- | --- | --- |
+| 组名字符串：Vault 群组别名、Argo CD 的 `policy.csv`、Jenkins 授权表都按字符串匹配；新 IdP 的写法可能不同，例如 Keycloak 开启完整路径时发 `/access/vault/admins` | `access/<工具>/<角色>` 是命名约定；切换时让新 IdP 发出相同的字符串，做不到就在映射层统一改一次 | 约定已定 |
+| 用户 ID：Vault 按 GitLab 的 `sub` 建实体，新 IdP 的 `sub` 不同，每个人会变成新实体，实体上的 Login MFA 登记、禁用状态、审计历史都会断 | Terraform 按人员清单预建实体，先挂 GitLab 别名，切换时给同一实体再挂新 IdP 的别名（每个挂载点一个） | 随 Vault Login MFA 实施 |
+| 人员清单 | 清单是数据（`bootstrap/gitlab` 的 `users` 变量），GitLab 只是读它的一方，以后换成 IdP 的 Terraform provider 读同一份 | 已具备 |
+| claim | 只用标准 claim：`sub`、`groups`、`preferred_username`、`email`、`name`，不用 `groups_direct`、`https://gitlab.org/claims/groups/*` | 已具备 |
+| 登录入口 | Argo CD 经 Dex，换 connector 即可；Jenkins 同一时间只能有一个安全域，切换时保留本地应急管理员 | 设计 |
+
+**切换步骤**（并行运行，不停机）
+
+1. 新 IdP 按同一份清单建组、加人。
+2. Vault 在 Layer 0 新开一个挂载点（如 `auth/idp`），Layer 1 给它建一套外部群组，绑定相同的策略；两条登录路径并存一段时间。
+3. Dex 同时配两个 connector；Jenkins 在约定的窗口切换。
+4. GitLab 自己的登录也改走新 IdP，按邮箱关联已有账号，项目成员关系不变。
+5. 审计日志里没人再走旧路径后，删除 GitLab 的人员 OIDC 角色和 GitLab 里的 `access/` 组树。
+
+**过渡期的已接受风险**：GitLab 失守时，Vault、Argo CD、Jenkins 的人员登录一起失守。补偿：Vault Login MFA（不依赖 GitLab，过渡期最有价值，优先实施）；会话 8 小时、凭据盘点、Admin Mode；三个工具各留一个平时禁用、不依赖 GitLab 的应急账号；Jenkins 和 Argo CD 的管理员组保持最小。
+
+**触发条件**（满足任意一条就切换）：进入生产或开始处理真实数据；要给没有 GitLab 账号的人开权限（外包、审计）；需要 WebAuthn、跟随 HR 系统自动入离职、访问评审或限时授权；公司已有可接入的 IdP（这种情况成本很低，尽早切）。
+
+## 业界参考
+
+没有哪份公开资料正好讲 GitLab、Vault、Argo CD、Jenkins 合在一起的权限模型，但每个环节都有权威做法（2026-12-03 查阅）：
+
+| 环节 | 业界做法 | 和本设计比 |
+| --- | --- | --- |
+| 授权组 | AD 的 AGDLP：人进角色组，角色组嵌进资源组，权限只授给资源组 | `access/<工具>/*` 相当于资源组。GitLab 嵌套不了（社区反馈：组共享得到的成员资格不进 `groups` claim），所以人直接进叶子组，角色层放在 Terraform 人员清单 |
+| CI 访问 Vault | GitLab `id_tokens` + Vault JWT，按 `project_path`、`ref`、`ref_type` 等绑定（GitLab 文档、HashiCorp WAF）；GitLab 自己的基础设施也这样用 | 一致。WAF 示例还绑定 `pipeline_source=push`，收益有限：偷到 PAT 的人仍能在 push 流水线里点 apply |
+| Jenkins 访问 Vault | HashiCorp WAF：没有唯一首选；Kubernetes 认证对集群内 agent 评级最高，JWT/OIDC 高，AppRole 中等；从 agent 认证 | 见「Jenkins 接入（设计）」 |
+| 应用访问 Vault | HashiCorp Validated Design：平台身份优先，trusted orchestrator 其次，AppRole 最后 | 一致，demo-app 用 Kubernetes 认证 |
+| Argo CD 与秘密 | Argo CD 文档不推荐 secret 注入插件（生成的清单连同秘密缓存在 Redis，经 repo-server 也能取到），推荐在目标集群里取秘密 | 一致，Argo CD 不拿 Vault token；要防的是「统一授权组树」里的间接权限 |
+| Argo CD 授权 | `g, <group>, <role>`，AppProject 角色，收紧 `policy.default` | ADR-0002 已按此设计 |
+| 威胁清单 | OWASP Top 10 CI/CD Security Risks；CISA/NSA《Defending CI/CD Environments》（2023） | 加固表的「OWASP」列 |
+| 供应链 | SLSA、CNCF Secure Software Factory、NIST SP 800-204D：构建隔离、签名与出处证明、部署前验证 | 现在只有 SBOM 和扫描；Jenkins 接入后做签名与验签 |
+
+资料：
+
+- [OWASP Top 10 CI/CD Security Risks](https://owasp.org/www-project-top-10-ci-cd-security-risks/)
+- [CISA/NSA: Defending CI/CD Environments](https://media.defense.gov/2023/Jun/28/2003249466/-1/-1/0/CSI_DEFENDING_CI_CD_ENVIRONMENTS.PDF)
+- [HashiCorp WAF: CI/CD secrets — Jenkins](https://developer.hashicorp.com/well-architected-framework/secure-systems/secure-applications/ci-cd-secrets/jenkins)、[— GitLab](https://developer.hashicorp.com/well-architected-framework/secure-systems/secure-applications/ci-cd-secrets/gitlab)
+- [HashiCorp Validated Design: Authentication for applications](https://developer.hashicorp.com/validated-designs/vault-operating-guides-adoption/authentication-for-applications)
+- [GitLab: Use HashiCorp Vault secrets in GitLab CI/CD](https://docs.gitlab.com/ci/secrets/hashicorp_vault)、[GitLab Handbook: external secret storage](https://handbook.gitlab.com/handbook/security/external-secret-storage)
+- [GitLab as OpenID Connect identity provider](https://docs.gitlab.com/integration/openid_connect_provider)、[MR 27264：groups claim 不区分角色](https://gitlab.com/gitlab-org/gitlab/-/merge_requests/27264)、[论坛：组共享不进 groups claim](https://forum.gitlab.com/t/groups-claim-does-not-include-access-to-shared-groups/94823)
+- [GitLab: Protected container tags](https://docs.gitlab.com/user/packages/container_registry/protected_container_tags/)、[Security telemetry](https://docs.gitlab.com/security/security_telemetry/)、[Job artifacts](https://docs.gitlab.com/ci/jobs/job_artifacts)
+- [Argo CD: RBAC](https://argo-cd.readthedocs.io/en/stable/operator-manual/rbac/)、[Secret Management](https://argo-cd.readthedocs.io/en/latest/operator-manual/secret-management/)
+- [Jenkins oidc-provider](https://github.com/jenkinsci/oidc-provider-plugin)、[oic-auth](https://plugins.jenkins.io/oic-auth)
+- [AGDLP](https://en.wikipedia.org/wiki/AGDLP)、[CNCF Secure Software Factory](https://tag-security.cncf.io/community/working-groups/supply-chain-security/secure-software-factory/secure-software-factory/)、[NIST SP 800-204D](https://csrc.nist.gov/pubs/sp/800/204/d/final)
+
 ## 安全考量与生产化差距
 
 本 demo 为了在笔记本上一键跑通做了以下简化；上生产前逐项补齐。
@@ -465,14 +710,17 @@ GitLab 清理干净后接回：
 
 ## 验证方案
 
-2026-12-02 在本机（OrbStack，arm64）上全部通过。只有 MySQL 时：`make verify` 36/36（连续 3 次），`make verify-rotation` 另加 3 项轮换检查。接入 Redis、Couchbase、ClickHouse、Kafka 后：`make verify` 78/78；`make verify-rotation` 共 83 项全部通过，新增的 2 项验证 Kafka 证书在旧证书过期前已续签，且旧证书过期后消息仍能写入。2026-12-03 开启 GitLab 两步验证与 Admin Mode 后，make verify 增至 84 项并全部通过。首次运行有 4 项失败，都与本改动无关：数据存储检查只采样 6 次请求，碰巧全落在同一个 Pod；Vault 容器日志已轮转，最近又没有流水线登录，审计中找不到 pipeline_id。触发一次 main 流水线后重跑，全部通过。`make demo-mr` 跑完了整个 MR 流程，扩展组件的 Layer 1 变更也经 MR !3–!5 合入。`make lint` 和 `make scan` 均无告警。OIDC 登录由脚本模拟浏览器完成（登录 GitLab：密码 + TOTP 验证码 → 授权 → 回调 Vault）。
+2026-12-02 在本机（OrbStack，arm64）上全部通过。只有 MySQL 时：`make verify` 36/36（连续 3 次），`make verify-rotation` 另加 3 项轮换检查。接入 Redis、Couchbase、ClickHouse、Kafka 后：`make verify` 78/78；`make verify-rotation` 共 83 项全部通过，新增的 2 项验证 Kafka 证书在旧证书过期前已续签，且旧证书过期后消息仍能写入。2026-12-03 开启 GitLab 两步验证与 Admin Mode 后，make verify 增至 84 项并全部通过。首次运行有 4 项失败，都与本改动无关：数据存储检查只采样 6 次请求，碰巧全落在同一个 Pod；Vault 容器日志已轮转，最近又没有流水线登录，审计中找不到 pipeline_id。触发一次 main 流水线后重跑，全部通过。`make demo-mr` 跑完了整个 MR 流程，扩展组件的 Layer 1 变更也经 MR !3–!5 合入。`make lint` 和 `make scan` 均无告警。2026-12-03 在分支 `feat/gitlab-hardening` 上把运行中的环境迁移到统一授权组树（见「迁移步骤」）后，`make verify` 增至 108 项并全部通过，新增 24 项覆盖授权组树、实例设置、凭据盘点、Runner 隔离、CI 角色的来源地址和一键封禁；`make demo-mr` 跑通（MR !8），这次迁移本身经 MR !6、!7 合入；`make lint` 新增 conftest 单元测试（18 项），全部通过。OIDC 登录由脚本模拟浏览器完成（登录 GitLab：密码 + TOTP 验证码 → 授权 → 回调 Vault）。
 
 | 领域 | 自动检查的内容 |
 | --- | --- |
 | DNS / 网络 | 集群内 `gitlab.127.0.0.1.nip.io` 解析到 Service，Vault Pod 拿到的 issuer 与外部一致 |
 | GitLab 登录 | 对所有人（含管理员）强制 2FA、无宽限期，Admin Mode 已开启；root 和演示用户都已登记 2FA；不带 `admin_mode` scope 的 root PAT 调管理 API 返回 403、调普通 API 返回 200；密码正确但验证码错误时 GitLab 拒绝登录 |
-| 身份 | alice → `vault-operator`，bob → `app-developer`，carol → `dba`；eve（不在任何 `acme/*` 子组）通过 GitLab 两步验证后仍被 Vault 拒绝：`claim "groups" does not match` |
-| 最小权限 | alice 写 policy、读 KV、删 audit 均返回 403；bob 取 `app-rw` / `dba-admin` 返回 403；carol 读 KV、取 `app-rw` 返回 403 |
+| 身份 | alice → `vault-operator`，bob → `app-developer`，carol → `dba`（分别来自 `access/vault/admins`、`app-team`、`dba`）；eve（只在代码协作组 `acme/developers`）和 root 通过 GitLab 两步验证后仍被 Vault 拒绝：`claim "groups" does not match`；OIDC 角色的 `bound_claims` 是 `["access/vault/*"]` |
+| GitLab 授权与实例设置 | 普通用户不能建顶级组；Public 受限；会话 8 小时且从登录起算；feed token 关闭；`access` 的 Owner 只有被封禁的 `access-owner`，`access/vault` 没有直接成员；叶子组成员都是 Guest，alice 的 `api` PAT 往 `access/vault/admins` 加人返回 403；vault-config 的项目成员是 alice Maintainer、bob 和 carol Developer；`gitlab-creds.sh` 盘点没有违规项 |
+| 流水线隔离 | `kind-protected` Runner 是 `ref_protected` 且不接无 tag 的作业；最近一条 main 流水线的作业全部跑在它上面，最近一条 MR 流水线的作业一个都没有；main 的 `policy` 作业成功；从宿主机用 CI 角色登录返回 `permission denied`，同样的请求从 Pod 发出则进入 JWT 校验（对照） |
+| 应急封禁 | `gitlab-lockout.sh lock bob` 后：GitLab 状态为 blocked，bob 已有的 Vault token 立即返回 403，按实体吊销了他的 token，经 GitLab 拿不到新的 Vault token；`unlock` 后 bob 重新登录，仍是 `app-developer` |
+| 最小权限 | alice 写 policy、读 KV、删 audit、给自己的实体加策略均返回 403；bob 取 `app-rw` / `dba-admin` 返回 403；carol 读 KV、取 `app-rw` 返回 403 |
 | 人员 DB 凭据 | bob 的 `readonly` 账号能 SELECT，INSERT 被拒；吊销 lease 后账号立即从 `mysql.user` 消失；carol 的 `dba-admin` lease 为 1800s |
 | 应用 DB 凭据 | 两个副本各用一个 `v-kubernetes-app-rw-*` 账号；到达 max\_ttl（300s）后换用新账号，旧账号被 DROP，应用不中断 |
 | 应用加固 | 跨站 POST 返回 403（CSRF 保护） |

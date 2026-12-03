@@ -2,7 +2,7 @@
 
 在一台笔记本的 kind 集群里搭一套可复现的 DevSecOps 演示，覆盖以下能力：
 
-- **团队成员用 GitLab 账号登录 Vault**（OIDC）。GitLab 群组决定 Vault 权限，Vault 里没有本地账号。
+- **团队成员用 GitLab 账号登录 Vault**（OIDC）。GitLab 专用授权组 `access/vault/*` 决定 Vault 权限（与 Argo CD 共用同一棵授权组树，和代码协作组分开），Vault 里没有本地账号。
 - **Vault 配置即代码**：策略、群组映射、DB 角色都放在 GitLab 项目 `acme/vault-config` 里，只能经 MR → 评审 → 流水线 apply 修改。流水线用 GitLab `id_tokens` (JWT) 换取短期 Vault token，GitLab 里不存放任何静态 Vault token。
 - **MySQL 动态凭证**：每个 Pod、每个人每次申请都会拿到一个独立的 MySQL 账号。账号到期或被撤销时自动 `DROP USER`。
 - **更多数据存储**：Redis、Couchbase、ClickHouse 也是每个 Pod 一个动态账号；Kafka 只开 mTLS，客户端证书由 Vault PKI 签发、10 分钟过期，ACL 和 topic 由 Terraform 管理。
@@ -50,12 +50,14 @@ make info      # 地址与账号
 
 ### 演示用户
 
-| 用户 | GitLab 群组 | Vault 策略 | 能做什么 |
+| 用户 | GitLab 授权组（Guest） + vault-config 项目角色 | Vault 策略 | 能做什么 |
 | --- | --- | --- | --- |
-| alice | `acme/vault-admins`（Maintainer） | `vault-operator` | 只读查看配置、处置事故（撤销 lease、禁用 entity）、评审并 apply MR；**不能**读密钥值，也不能直接改配置 |
-| bob | `acme/app-team` | `app-developer` | 管理 `kv/demo-app/*`，申请只读账号（MySQL `readonly`、Redis `cache-ro`、ClickHouse `analytics-ro`）；可提 MR，不能合并 |
-| carol | `acme/dba` | `dba` | 同 bob 的只读账号，外加 `dba-admin`（30 分钟 JIT）MySQL 账号；可查看所有连接配置（不含密码） |
-| eve | （无） | — | 被 Vault 拒绝（`bound_claims` 要求 `acme/*` 群组） |
+| alice | `access/vault/admins` + Maintainer | `vault-operator` | 只读查看配置、处置事故（撤销 lease、禁用 entity）、评审并 apply MR；**不能**读密钥值，也不能直接改配置 |
+| bob | `access/vault/app-team` + Developer | `app-developer` | 管理 `kv/demo-app/*`，申请只读账号（MySQL `readonly`、Redis `cache-ro`、ClickHouse `analytics-ro`）；可提 MR，不能合并 |
+| carol | `access/vault/dba` + Developer | `dba` | 同 bob 的只读账号，外加 `dba-admin`（30 分钟 JIT）MySQL 账号；可查看所有连接配置（不含密码） |
+| eve | 只在代码协作组 `acme/developers`（Reporter） | — | 被 Vault 拒绝（`bound_claims` 要求 `access/vault/*` 群组）；root 同样被拒 |
+
+授权和代码协作是两套成员关系：`access/vault/*` 决定 Vault 权限，成员一律 Guest，不能往组里加人；`access/` 的 Owner 是被封禁的专用账号 `access-owner`，root 不在其中；`acme/vault-config` 的项目角色决定能否提 MR、能否合并。设计见 [docs/design.md](docs/design.md)「统一授权组树」。
 
 密码在 `jq . .secrets/gitlab-users.json`。GitLab 对所有人（含管理员）强制两步验证，引导时已为 root 和演示用户登记 TOTP，种子在 `.secrets/gitlab-totp.json`：浏览器登录时用 `make otp AS=bob` 取当前验证码，`make login` 和 `verify.sh` 会自动计算。同一用户 30 秒内只能用一次验证码，所以脚本连续登录同一用户时会等到下一个窗口。管理员进入 Admin Area 前要重新认证（Admin Mode），管理 API 只认带 `admin_mode` scope 的 PAT。
 
@@ -76,9 +78,9 @@ make db-users                               # 查看当前存在的 MySQL 账号
 `acme/vault-config` 是唯一的变更入口，流程如下（`make demo-mr` 会自动跑完一遍）：
 
 1. 任何团队成员建分支、改 Terraform、提 MR。
-2. MR 流水线依次运行 `fmt`/`validate` → gitleaks → trivy → **只读** `terraform plan`（Vault 角色 `vault-config-plan`）。
-3. `acme/vault-admins` 成员评审后合并。`main` 受保护：任何人都不能直接推送，只有 Maintainer 能合并。
-4. `main` 流水线用写权限角色 `vault-config-apply` 再 plan 一次。这个角色绑定 `ref=main` 且要求 `ref_protected=true`。之后由 Maintainer 手动触发 **apply**。
+2. MR 流水线依次运行 `fmt`/`validate` → gitleaks → trivy → **只读** `terraform plan`（Vault 角色 `vault-config-plan`）→ `policy`（conftest 检查计划，拦截明显的提权，并把权限变更列给评审人）。作业跑在普通 Runner（命名空间 `gitlab-runner`）。
+3. vault-admins（`acme/vault-config` 的 Maintainer）评审后合并。`main` 受保护：任何人都不能直接推送，只有 Maintainer 能合并。
+4. `main` 流水线在受保护 Runner（命名空间 `gitlab-runner-protected`，只接受保护分支的作业）上用写权限角色 `vault-config-apply` 再 plan 一次。这个角色绑定 `ref=main` 且要求 `ref_protected=true`，两个 CI 角色都只接受集群 Pod 网段的来源地址。之后由 Maintainer 手动触发 **apply**。
 
 > 仓库里的 `vault-config/` 只是**初始种子**，在 `make vault-bootstrap` 时推送到 GitLab。此后的唯一真源是 GitLab 上的 `acme/vault-config`。要把仓库里的改动提给它，用 `make mr-sync TITLE="..." FILES="kafka.tf ..."`：只提交列出的文件，并照常走 bob 提 MR → alice 评审、合并、apply 的流程。
 
@@ -116,8 +118,11 @@ make break-glass       # 用解封密钥法定人数生成临时 root token（�
 make break-glass-end   # 用完立即撤销
 make verify-rotation   # 额外观察一次 demo-app 凭证轮换（最长约 11 分钟，要等 Kafka 旧证书过期）
 make mr-sync TITLE=... FILES=...   # 把仓库里的 vault-config 文件作为 MR 提给 acme/vault-config
+make gitlab-creds      # 盘点 GitLab 的 PAT、SSH key、机器人/部署/触发令牌；REVOKE=1 吊销违规项
+make gitlab-lockout AS=bob   # GitLab 凭据丢失：封禁账号、禁用 Vault 实体并吊销其 token、列出近 7 天操作
+make gitlab-unlock AS=bob    # 解除封禁
 make plugins           # 构建 ClickHouse 插件镜像，核对 sha256，扫描并加载进 kind
-make lint              # terraform fmt/validate、kubeconform、shellcheck、gitleaks、trivy config
+make lint              # terraform fmt/validate、conftest 单元测试、kubeconform、shellcheck、gitleaks、trivy config
 make scan              # demo-app 镜像漏洞扫描 + CycloneDX SBOM（reports/）
 make down              # 删除集群（保留 .secrets/）
 make clean             # 删除集群和全部生成的密钥/状态
@@ -126,8 +131,9 @@ make clean             # 删除集群和全部生成的密钥/状态
 ## `make verify` 检查了什么
 
 - **GitLab 登录**：对所有人（含管理员）强制两步验证、无宽限期，Admin Mode 已开启；root 和演示用户都已登记 2FA；不带 `admin_mode` scope 的 root PAT 调不了管理 API；密码正确但验证码错误时 GitLab 拒绝登录。
-- **身份**：alice/bob/carol 的 OIDC 登录分别映射到正确的策略；eve 能通过 GitLab 登录，但被 Vault 拒绝。
-- **最小权限**：alice 不能写策略、不能读密钥、不能关闭审计；bob 拿不到 `app-rw`/`dba-admin`；carol 读不了 KV。
+- **GitLab 授权与实例设置**：普通用户不能建顶级组，Public 受限，会话 8 小时，feed token 关闭；`access` 的 Owner 只有被封禁的 `access-owner`，`access/vault` 没有直接成员，叶子组成员都是 Guest，alice 的 PAT 也不能往授权组加人；vault-config 的项目成员正确；凭据盘点没有违规项。
+- **身份**：alice/bob/carol 的 OIDC 登录分别映射到正确的策略；eve（只在代码协作组）和 root 能通过 GitLab 登录，但被 Vault 拒绝。
+- **最小权限**：alice 不能写策略、不能读密钥、不能关闭审计、不能给自己的实体加策略；bob 拿不到 `app-rw`/`dba-admin`；carol 读不了 KV。
 - **动态凭证**：bob 的 readonly 账号能 `SELECT`、不能 `INSERT`；撤销 lease 后账号立即从 MySQL 消失；carol 的 `dba-admin` 有效期为 30 分钟。
 - **应用**：两个 Pod 使用各自独立的 MySQL 账号；跨站 POST 被拒（CSRF）。
 - **Redis**：两个 Pod 各有独立 ACL 用户；`default` 已禁用；`cache-ro` 能读 `demo:*`、不能写、读不到其他前缀；撤销后无法认证；动态用户已持久化到 aclfile。
@@ -135,15 +141,16 @@ make clean             # 删除集群和全部生成的密钥/状态
 - **ClickHouse**：插件 sha256 与 `plugins/SHA256SUMS` 一致；`analytics-ro` 能 `SELECT`、不能 `INSERT`、读不了 `system.users`；动态用户带 `VALID UNTIL`；撤销后被删除；`session_log` 记录了登录。
 - **Kafka**：demo-app 证书有效期不超过 10 分钟；bob 签不了 demo-app 证书；demo-app 签不了 `CN=kafka-broker`，也用不了 broker 角色；`CN=demo-app` 能看到自己的 topic，但不能建 topic、不能列 ACL；自签的 `CN=kafka-acl-admin` 和过期证书都被拒；demo-app 的 ACL 只有 Terraform 管理的 `demo.` 前缀。
 - **凭证卫生**：初始 root token 已撤销；MySQL、Redis 引导密码 Secret 已删除，`.secrets/` 里没有引导密码副本；MySQL root 不能经网络登录；Layer 0 state 不含私钥和存储密码；Layer 1 state 不含 Kafka 私钥。
-- **网络**：从 default 命名空间访问 MySQL、Redis、Couchbase、ClickHouse、Kafka 都被拦截（同时用 Vault 做对照，证明探测 Pod 本身是正常的）。Kafka 另外放行 gitlab-runner 命名空间（CI 里的 Kafka provider）。
+- **网络**：从 default 命名空间访问 MySQL、Redis、Couchbase、ClickHouse、Kafka 都被拦截（同时用 Vault 做对照，证明探测 Pod 本身是正常的）。Kafka 另外放行两个 Runner 命名空间（CI 里的 Kafka provider）。
 - **审计**：审计日志记录了 GitLab 用户名和 CI `pipeline_id`，且不含明文 DB 密码（HMAC）。
-- **GitOps**：`main` 禁止直接推送，并且有成功的 plan。
+- **GitOps**：`main` 禁止直接推送，并且有成功的 plan 和策略检查；main 的作业只跑在受保护 Runner，MR 的作业从不在它上面跑；从宿主机用 CI 角色登录 Vault 被来源地址拒绝。
+- **应急封禁**：封禁 bob 后他已有的 Vault token 立即失效、拿不到新 token；解封后恢复。
 
 ## DevSecOps 实践对照
 
 | 实践 | 本仓库的做法 |
 | --- | --- |
-| 集中身份、无共享账号 | GitLab OIDC + 外部群组，Vault 中无 userpass；GitLab 强制两步验证并开启 Admin Mode；root token 用完即撤销 |
+| 集中身份、无共享账号 | GitLab OIDC + 外部群组（专用授权组树 `access/vault/*`，成员 Guest，与代码协作组分开），Vault 中无 userpass；GitLab 强制两步验证并开启 Admin Mode；root token 用完即撤销 |
 | 最小权限 / JIT | 按群组划分策略；DB 账号短期有效、限制连接数；`dba-admin` 30 分钟 |
 | 职责分离 | 只有 vault-admins（Maintainer）能合并，Developer 提的 MR 自己合不了（CE 无法阻止 Maintainer 合并自己的 MR，见「与生产环境的差距」）；只有受保护的 `main` 能拿到写权限 Vault 角色；apply 需要 Maintainer 手动触发 |
 | 无静态凭证 | CI 用 `id_tokens`；应用用 aud 绑定的 10 分钟投射 SA token；各存储 `vault` 账号的密码已被 Vault 轮换，没有人知道；Kafka 用 10 分钟客户端证书 |
@@ -164,7 +171,7 @@ kind/            kind 集群配置（端口仅绑 127.0.0.1）
 k8s/             命名空间（PSA）、GitLab、MySQL、Redis、Couchbase、ClickHouse、Kafka、demo-app 清单
 plugins/         第三方 Vault 插件构建（ClickHouse）：Dockerfile、依赖集、SHA256SUMS
 helm/            Vault、GitLab Runner 的 values
-bootstrap/gitlab Terraform：GitLab 实例设置、群组/用户、OIDC 应用、vault-config 项目、Runner
+bootstrap/gitlab Terraform：GitLab 实例设置、授权组树与用户、OIDC 应用、vault-config 项目及其成员、Runner
 bootstrap/vault  Terraform Layer 0（见上）
 vault-config/    Terraform Layer 1 种子 + .gitlab-ci.yml（推送到 acme/vault-config）
 app/             demo-app（Go，distroless）
